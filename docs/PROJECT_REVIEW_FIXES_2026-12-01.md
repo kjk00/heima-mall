@@ -1,6 +1,6 @@
 # 2026-12-01 项目审查修复记录
 
-对应项目根目录 project-review-2026-12-01.md，共 18 项：H1–H3、M1–M9、L1–L6。原审查报告保留不变。本记录说明当前工作区中的实现、验证结果和部署要求；不代表已提交、已部署或远程 CI 已通过。
+对应项目根目录 project-review-2026-12-01.md，共 18 项：H1–H3、M1–M9、L1–L6。原审查报告保留不变。本记录说明实现、验证结果和部署要求；首次修复后执行的真实 MySQL 迁移及 GitHub CI 结果见文末。
 
 ## 逐项处理
 
@@ -15,7 +15,7 @@
 | M4 | run.py 统一拒绝 workers 非 1 的配置，README 说明所有进程内状态的限制。 | test_startup_contract.py。 |
 | M5 | 移出受版本控制的非 Markdown 运行产物；压测 HTML/JS 迁往 scripts/browser-stress；根目录五个历史脚本迁往 scripts/legacy，其中 Redis 检查脚本更名。修正归档后的根路径定位，去除硬编码连接覆盖，保留敏感报告忽略规则。 | 两后端黑盒均断言压测静态资源为 404；Python/JS 语法检查；凭证安全回归。 |
 | M6 | .env.example 明确声明 COOKIE_SECURE=0，说明生产 HTTPS（含代理终止 TLS）应设为 1。 | 配置与 README 核对、认证 Cookie 回归。 |
-| M7 | orders 新增 refund_status，使用 none/pending/approved/rejected；申请、审核与业务变更处于同一事务。统计统一按字段排除已退款收入。兼容旧 status，SQLite/同步及异步 MySQL 增量升级与历史回填保持一致。 | test_refund_status.py。覆盖两后端流程、库存与收入、失败回滚、幂等、SQLite 历史迁移及 MySQL 初始化调用契约。 |
+| M7 | orders 新增 refund_status，使用 none/pending/approved/rejected；申请、审核与业务变更处于同一事务。统计统一按字段排除已退款收入。兼容旧 status，SQLite/同步及异步 MySQL 增量升级与历史回填保持一致。 | test_refund_status.py；后续已执行本机真实 MySQL 迁移及同步/异步订单集成回归，结果见文末。 |
 | M8 | 商品检索转义字符串改为 escaped，保留 search 为搜索引擎对象。 | 商品 SQL/ES 路由回归与批量读取测试。 |
 | M9 | stdlib 后台路由只鉴权一次，将结果传入业务分发；继续在解析受保护请求前鉴权。 | test_commerce_contract.py 及权限回归。 |
 | L1 | OpenAPI operationId 包含方法与路径，原生与兼容文档保持唯一。 | test_api_route_contracts.py。 |
@@ -23,7 +23,7 @@
 | L3 | 删除 HTML 清洗中两分支相同的三元表达式。 | 页面及 HTML 清洗回归。 |
 | L4 | 保留正在使用的 .venv，将旧 venv、.idea、.coverage、.pytest_cache 归档到 .local；pytest/coverage 后续产物指向 .local，补齐忽略规则。 | 根目录及配置核对、完整 pytest 回归。 |
 | L5 | 依赖检查集中到 app/dependencies.py，按后端与启用服务选择；同步 pyproject 的可选依赖声明，增加声明一致性检查。 | test_startup_contract.py。 |
-| L6 | 新增 scripts/test_javascript.py，登记并校验全部 8 个实际 JS 测试文件；GitHub Actions 分别运行 Python 和完整 Node/真实 Chromium 测试。 | 全部 7 个 Node/VM 文件、1 个真实 Chrome/CDP 文件通过；真实浏览器覆盖桌面和移动视口。远程 CI 尚未执行。 |
+| L6 | 新增 scripts/test_javascript.py，登记并校验全部 8 个实际 JS 测试文件；GitHub Actions 分别运行 Python 和完整 Node/真实 Chromium 测试。 | 全部 7 个 Node/VM 文件、1 个真实 Chrome/CDP 文件通过；真实浏览器覆盖桌面和移动视口。GitHub 首次远程运行两个任务均成功，见文末。 |
 
 ## 保留的同批修复
 
@@ -46,12 +46,25 @@
 
 本轮最终 HTTP 报告保存在 /private/tmp/heima-review-blackbox-stdlib-final-2026-12-01.json 和 /private/tmp/heima-review-blackbox-fastapi-final-2026-12-01.json，各有同名 Markdown；企业验收结果为 /private/tmp/heima-review-enterprise-final-2026-12-01.json。
 
-验证边界：29 项条件跳过不计入通过。SQLite 真实事务及 MySQL 初始化契约已验证，本轮未执行真实 MySQL 表迁移、行锁争用或全部外部服务集成。CI 配置已写入，尚无 GitHub 远程运行结果。
+首次修复的验证边界：29 项条件跳过不计入通过；当时未执行真实 MySQL 表迁移、行锁争用或全部外部服务集成。后续已补充本机真实 MySQL 迁移、并发集成测试和 GitHub CI 核查，详见文末；这仍不等同于所有外部服务均已验证。
 
 ## 升级与配置
 
 1. 管理员：先注册普通账号，再由服务器管理员使用商城相同的环境和数据库配置运行 manage_admin.py --phone <已注册手机号> --super-admin，随后重新登录。HTTP 初始化不会恢复。
 2. HTTPS：设置 COOKIE_SECURE=1。TRUSTED_PROXY_NETWORKS 只填写实际代理对端 IP/CIDR；入口代理须覆盖外部提供的 X-Forwarded-For 和 X-Forwarded-Proto。直接使用 Uvicorn 时加 --no-proxy-headers；启动方式仍为单 worker。
-3. 退款迁移：已有 MySQL 库若日常运行使用 MYSQL_INITIALIZE_SCHEMA=0，更新代码后须先使用具备建表、改表和触发器权限的管理配置，执行 MYSQL_INITIALIZE_SCHEMA=1 .venv/bin/python scripts/check_mysql_async.py --initialize，完成 refund_status 添加与历史回填，再切回运行账号和 MYSQL_INITIALIZE_SCHEMA=0。迁移支持中断后重试，已初始化字段不在每次启动时重写。本轮未对商城实际数据库执行迁移。
+3. 退款迁移：其他已有 MySQL 库若日常运行使用 MYSQL_INITIALIZE_SCHEMA=0，更新代码后须先使用具备建表、改表和触发器权限的管理配置，执行 MYSQL_INITIALIZE_SCHEMA=1 .venv/bin/python scripts/check_mysql_async.py --initialize，完成 refund_status 添加与历史回填，再切回运行账号和 MYSQL_INITIALIZE_SCHEMA=0。迁移支持中断后重试，已初始化字段不在每次启动时重写。本机已配置数据库现已完成该迁移。
 4. 产物归档：47 个原受版本控制的非 Markdown 报告（共 17,109,679 字节）保存在 /private/tmp/heima-review-artifacts-2026-12-01/reports/，工作区以删除呈现；未重写 Git 历史。该临时目录可能被系统清理，需要长期保存时应另行备份。
 5. 本机开发状态：旧 venv、.idea、.coverage、.pytest_cache 保存在 .local/archived-dev-state-2026-12-01/，不进入版本控制；当前 .venv 保留可用。用户原有审查报告及其他无关文件保持原样。
+
+## 后续实际执行：MySQL 迁移与 GitHub CI
+
+2026-12-01 根据用户指令执行，目标为项目当前配置的本机 MySQL 8.4.13；未打印或提交连接凭据。
+
+- 迁移前确认实际订单表缺少 refund_status，并比对连接与备份容器的 server_uuid，确保备份和迁移作用于同一实例。
+- 使用 mysqldump --single-transaction 完整备份表、触发器、存储过程和事件。备份为 data/private/review-migration-2026-12-01/20261201T100810Z-before.sql，大小 4,160,828 字节，文件权限 0600；该目录被 Git 忽略。相邻 verification.json 保存校验记录。备份仅存本机，不随代码推送。
+- 执行正常异步初始化流程，退出码 0。refund_status 为 VARCHAR、NOT NULL、默认 none；8,191 条原订单均为 none，当前库没有历史退款，非法状态数及退款回填不一致数均为 0。
+- 对 19 张业务表按主键排序核对迁移前后行数和 SHA-256 指纹；排除新增退款字段及三张缓存/同步控制表后，原业务数据完全一致。
+- 补跑真实 MySQL 同步和异步集成测试，13/13 通过、0 跳过，覆盖订单优惠券、支付退款统计、最后一件库存竞争、后台取消与付款竞争、事务超时和取消回滚。所有测试使用随机隔离库并在结束后清理。
+- 首次补跑发现两条异步管理员测试准备代码把 MySQL 的路径标识误作 SQLite 文件。现已改为传入数据库实例，按后端使用真实连接，并在线程中执行同步 CLI 授权与验证码读取；相关 MySQL 用例和 SQLite 回归均已通过。
+- 修正测试夹具后重新执行完整 Python 回归：565 passed、29 skipped、731 subtests passed，1 条现有弃用警告。
+- 原修复提交 542b29a7436ba6f623105c543ac2e2ef01860c49 已位于 origin/main。GitHub Actions Tests #1（运行 ID 46618245145）状态为 Success，Python 任务耗时 2 分 37 秒，JavaScript/真实 Chromium 任务耗时 51 秒；总耗时 2 分 41 秒。两条警告为官方 Actions 使用 Node.js 20 运行时的弃用提示，未导致失败。本机随后修正的测试夹具须以新提交对应的后续 CI 结果为准。

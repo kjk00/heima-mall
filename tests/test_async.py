@@ -278,7 +278,7 @@ class AsyncORMTests(unittest.IsolatedAsyncioTestCase):
         order_id=response.json()['id']
         manager=await self.enterAsyncContext(self.httpx.AsyncClient(transport=self.httpx.ASGITransport(app=self.app),base_url='http://testserver',headers={'X-Requested-With':'HeimaMall'}))
         from tests.client import provision_async_admin
-        await provision_async_admin(manager, self.app.state.database.path,
+        await provision_async_admin(manager, self.app.state.database,
             {'name':'测试管理员','phone':'13900000002','password':'async-test-only'})
         async with self.app.state.database.connection() as connection:
             base_sales=(await connection.execute('SELECT sales FROM products WHERE id=1')).fetchone()[0]
@@ -358,7 +358,7 @@ class AsyncORMTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await c.post(f'/api/orders/{oid2}/receive')).status_code,409)
         manager=await self.enterAsyncContext(self.httpx.AsyncClient(transport=self.httpx.ASGITransport(app=self.app),base_url='http://testserver',headers={'X-Requested-With':'HeimaMall'}))
         from tests.client import provision_async_admin
-        await provision_async_admin(manager, self.app.state.database.path,
+        await provision_async_admin(manager, self.app.state.database,
             {'name':'管理员','phone':'13900000002','password':'async-test-only'})
         ship=await manager.post(f'/api/admin/orders/{oid2}/ship',json={'carrier':'顺丰','tracking_no':'SF1234567890'})
         self.assertEqual(ship.status_code,200,ship.text)

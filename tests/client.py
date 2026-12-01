@@ -6,22 +6,27 @@ from urllib.parse import urlsplit
 from wsgiref.util import setup_testing_defaults
 
 
-async def provision_async_admin(client, database_path, credentials):
+async def provision_async_admin(client, database, credentials):
     """Provision an ASGI fixture through registration, local CLI grant and login."""
+    import asyncio
     from app.database import Database
     from manage_admin import assign_admin
     registered = await client.post('/api/auth/register', json=credentials)
     if registered.status_code != 201:
         raise AssertionError(f'Administrator fixture registration failed: {registered.text}')
-    database = Database(database_path)
-    with database.connection() as connection:
-        assign_admin(connection, credentials['phone'], super_admin=True)
+    local_database = database.settings if database.backend == 'mysql' else Database(database.path)
+    def grant():
+        with local_database.connection() as connection:
+            assign_admin(connection, credentials['phone'], super_admin=True)
+    await asyncio.to_thread(grant)
     if (await client.get('/api/auth/me')).status_code != 401:
         raise AssertionError('Local administrator assignment did not revoke the old session')
     captcha = (await client.get('/api/auth/captcha')).json()
-    with database.connection() as connection:
-        code = connection.execute('SELECT code FROM login_captchas WHERE id=?',
-                                  (captcha['captcha_id'],)).fetchone()['code']
+    def read_code():
+        with local_database.connection() as connection:
+            return connection.execute('SELECT code FROM login_captchas WHERE id=?',
+                                      (captcha['captcha_id'],)).fetchone()['code']
+    code = await asyncio.to_thread(read_code)
     logged_in = await client.post('/api/admin/auth/login', json={
         'phone': credentials['phone'], 'password': credentials['password'],
         'captcha_id': captcha['captcha_id'], 'captcha_code': code,
