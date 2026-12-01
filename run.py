@@ -1,7 +1,6 @@
 """Run the asynchronous service; explicitly select stdlib for legacy local use."""
 import argparse
 import errno
-import importlib.util
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
 
@@ -22,27 +21,19 @@ def main():
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8000)
     parser.add_argument('--backend', choices=['auto', 'stdlib', 'fastapi'], default='fastapi')
-    parser.add_argument('--workers', type=int, default=1, help='FastAPI工作进程数；每个进程拥有独立连接池')
+    parser.add_argument('--workers', type=int, default=1, help='当前仅支持1；认证、图片及请求准入限流使用进程内状态')
     arguments = parser.parse_args()
-    required = ['fastapi', 'uvicorn', 'jinja2', 'sqlalchemy', 'aiomysql', 'redis', 'greenlet', 'PIL', 'jwt', 'aiohttp']
-    import os
-    if os.getenv('DATABASE_BACKEND', 'mysql') == 'sqlite':
-        required.append('aiosqlite')
-    available = all(importlib.util.find_spec(name) for name in required)
+    if arguments.workers != 1:
+        parser.error('当前认证、图片和请求准入限流使用进程内状态，必须设置 --workers 1')
+    from app.dependencies import missing_dependencies
+    missing = missing_dependencies(arguments.backend)
+    if missing:
+        parser.error('所选后端或已配置功能缺少依赖：' + '、'.join(missing) + '；请运行 pip install -r requirements.txt')
     use_fastapi = arguments.backend != 'stdlib'
-    if use_fastapi and not available:
-        parser.error('异步服务依赖尚未安装，请运行 pip install -r requirements.txt')
-    if not 1 <= arguments.workers <= 16:
-        parser.error('--workers必须为1–16')
-    if arguments.workers > 1:
-        from app.auth_mvp import AuthService
-        auth = AuthService()
-        if auth.sms_enabled or auth.wechat_enabled:
-            parser.error('短信/微信登录 MVP 使用单进程验证码状态，请设置 --workers 1')
     if use_fastapi:
         import uvicorn
-        uvicorn.run('app.main:app', host=arguments.host, port=arguments.port, workers=arguments.workers,
-                    limit_concurrency=512, backlog=2048, timeout_keep_alive=5)
+        uvicorn.run('app.main:create_app', factory=True, host=arguments.host, port=arguments.port, workers=arguments.workers,
+                    limit_concurrency=512, backlog=2048, timeout_keep_alive=5, proxy_headers=False)
     else:
         from contextlib import ExitStack
         from app.server import MallApplication

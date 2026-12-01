@@ -12,7 +12,8 @@ const violations = [], errors = [], requests = [];
 async function main() {
   assert.equal(typeof WebSocket, 'function', 'Use Node.js with built-in WebSocket support');
   const profile = path.join(directory, 'chrome-profile');
-  chrome = spawn(chromePath, ['--headless=new', '--disable-gpu', '--no-first-run',
+  const sandboxArgs=process.env.CHROME_NO_SANDBOX==='1'?['--no-sandbox']:[];
+  chrome = spawn(chromePath, [...sandboxArgs,'--headless=new', '--disable-gpu', '--no-first-run',
     '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + profile,
     'about:blank'], {stdio:'ignore'});
   let port;

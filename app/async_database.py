@@ -13,6 +13,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.database import Database
+from app.refund_status import REFUND_STATUS_BACKFILL, REFUND_STATUS_VALUES
 from app.mysql import MySQLDatabase, Row, translate_sql, SESSION_ADDITIONS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -218,6 +219,10 @@ class AsyncDatabase:
                 (self.settings.name, 'orders', 'request_hash'))).fetchone()
             if not exists:
                 await connection.execute("ALTER TABLE orders ADD COLUMN request_hash VARCHAR(64) NOT NULL DEFAULT ''")
+            if not (await connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
+                    (self.settings.name, 'orders', 'refund_status'))).fetchone():
+                await connection.execute("ALTER TABLE orders ADD COLUMN refund_status VARCHAR(16) NOT NULL DEFAULT 'none' CHECK(refund_status IN " + REFUND_STATUS_VALUES + ")")
+            await connection.execute(REFUND_STATUS_BACKFILL)
             for column, ddl in (('detail_html', "TEXT NOT NULL DEFAULT ('')"), ('params_json', "TEXT NOT NULL DEFAULT ('[]')")):
                 exists = (await connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
                     (self.settings.name, 'products', column))).fetchone()

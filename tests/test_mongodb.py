@@ -158,9 +158,9 @@ class MongoDBProductFlowTests(unittest.TestCase):
         self.app = MallApplication(Path(self.directory.name) / 'params.db')
         self.admin = Client(self.app)
         self.customer = Client(self.app)
-        self.assertEqual(self.admin.post('/api/admin/setup', {
+        self.assertEqual(self.admin.provision_admin({
             'name': '参数测试', 'phone': '13700000001', 'password': 'integration-test-only',
-        })['status'], 201)
+        })['status'], 200)
         self.replica = MemoryParams()
         self.enterContext(patch.object(mongodb, 'store', return_value=self.replica))
         self.enterContext(patch.object(mongodb, '_trip'))

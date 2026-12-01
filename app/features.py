@@ -189,6 +189,7 @@ async def request_refund(order_id,payload,user,connection):
         if order['status']!='paid': raise MallError(409,'只有已支付订单可以申请退款')
         if (await refund_open(order_id,connection)): raise MallError(409,'该订单已有退款申请')
         rid=(await connection.execute('INSERT INTO refunds(order_id,user_id,reason,amount,idempotency_key) VALUES (?,?,?,?,?)',(order_id,user['id'],payload.reason,order['total'],payload.idempotency_key))).lastrowid
+        await connection.execute("UPDATE orders SET refund_status='pending' WHERE id=?", (order_id,))
     return dict((await connection.execute('SELECT * FROM refunds WHERE id=?',(rid,))).fetchone())
 
 
@@ -215,6 +216,7 @@ async def admin_decide_refund(refund_id,payload,user,connection):
         if payload.approve:
             await connection.lock_products(item['product_id'] for item in order['items'])
         (await connection.execute('UPDATE refunds SET status=?,note=?,restocked=?,processed_by=?,processed_at=? WHERE id=?',(decision,payload.note,restock,user['id'],now(),refund_id)))
+        await connection.execute('UPDATE orders SET refund_status=? WHERE id=?', (decision, order['id']))
         if payload.approve:
             for item in sorted(order['items'], key=lambda item: item['product_id']):
                 (await connection.execute('UPDATE products SET stock=stock+?,sales=MAX(0,sales-?),version=version+1 WHERE id=?',(item['quantity'] if restock else 0,item['quantity'],item['product_id'])))

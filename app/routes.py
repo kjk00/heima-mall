@@ -7,6 +7,14 @@ from app.schemas import (AdminProductInput, AdminProductUpdateInput, CartInput, 
                          ImageUploadInput, LoginInput, ProductStatusInput, QuantityInput,
                          RegisterInput, ShipmentInput, UserStatusInput)
 
+ORDER_ID_PATTERN = r'^[A-Za-z0-9_-]{1,40}$'
+ORDER_ID_MAX_LENGTH = 40
+
+
+def operation_id(method, path):
+    """Stable API identities distinguish HTTP methods sharing one handler."""
+    return method.lower() + '_' + re.sub(r'[^A-Za-z0-9_]+', '_', path).strip('_')
+
 
 @dataclass(frozen=True)
 class Route:
@@ -43,7 +51,6 @@ ROUTES = [
     Route('POST', '/api/orders/{order_id}/cancel', 'cancel', '取消未支付订单', '订单', auth=True),
     Route('POST', '/api/orders/{order_id}/receive', 'receive', '确认收货', '订单', auth=True),
     Route('GET', '/api/admin/setup', 'admin_setup_status', '管理员初始化状态', '后台登录'),
-    Route('POST', '/api/admin/setup', 'admin_setup', '首次创建管理员（仅本机）', '后台登录', RegisterInput, status=201),
     Route('POST', '/api/admin/auth/login', 'admin_login', '管理员登录', '后台登录', LoginInput),
     Route('GET', '/api/admin/auth/me', 'admin_me', '当前管理员', '后台登录', admin=True),
     Route('GET', '/api/admin/dashboard', 'admin_dashboard', '经营概览', '后台管理', admin=True),
@@ -157,11 +164,13 @@ def openapi_document():
         'description': '所有金额以人民币分为单位。Cookie 会话认证。写请求必须携带 X-Requested-With: HeimaMall。支付仅用于演示。'},
         'paths': {}, 'components': {'securitySchemes': {'session': {'type': 'apiKey', 'in': 'cookie', 'name': 'heima_session'}}, 'schemas': {}}}
     for route in ROUTES:
-        spec = {'summary': route.summary, 'operationId': route.operation, 'tags': [route.tag], 'responses': {str(route.status): {'description': '成功'}}}
+        spec = {'summary': route.summary, 'operationId': operation_id(route.method, route.path), 'tags': [route.tag], 'responses': {str(route.status): {'description': '成功'}}}
         parameters = []
         for name in re.findall(r'\{(\w+)\}',route.path):
             if '{' + name + '}' in route.path:
-                parameters.append({'name': name, 'in': 'path', 'required': True, 'schema': {'type': 'string' if name == 'order_id' else 'integer'}})
+                schema = ({'type': 'string', 'minLength': 1, 'maxLength': ORDER_ID_MAX_LENGTH, 'pattern': ORDER_ID_PATTERN}
+                          if name == 'order_id' else {'type': 'integer', 'minimum': 1, 'maximum': 2**63 - 1})
+                parameters.append({'name': name, 'in': 'path', 'required': True, 'schema': schema})
         if route.operation in {'products', 'orders', 'admin_products', 'admin_orders', 'admin_users'}:
             parameters.extend([{'name': 'page', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'default': 1}},
                                {'name': 'page_size', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 50, 'default': 12 if route.operation == 'products' else 10}}])

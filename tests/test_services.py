@@ -47,7 +47,7 @@ class MySQLIntegrationTests(unittest.TestCase):
         refund = self.client.post(f'/api/orders/{order_id}/refund', {'reason':'测试退款','idempotency_key':'mysql-integration-refund-0001'})
         self.assertEqual(refund['status'], 200, refund.get('json'))
         admin = Client(self.app)
-        self.assertEqual(admin.post('/api/admin/setup', dict(customer, phone='13900000002'))['status'], 201)
+        self.assertEqual(admin.provision_admin(dict(customer, phone='13900000002'))['status'], 200)
         self.assertEqual(admin.post(f"/api/admin/refunds/{refund['json']['id']}/decision", {'approve':True})['status'], 200)
         dashboard = admin.get('/api/admin/dashboard')
         self.assertEqual(dashboard['status'], 200, dashboard.get('json'))
@@ -132,8 +132,8 @@ class ProductContentServicesTests(unittest.TestCase):
         self.app = MallApplication(self.path)
         self.client = Client(self.app)
         self.admin = Client(self.app)
-        self.assertEqual(self.admin.post('/api/admin/setup',
-            {'name': '内容管理员', 'phone': '13700000001', 'password': 'integration-test-only'})['status'], 201)
+        self.assertEqual(self.admin.provision_admin(
+            {'name': '内容管理员', 'phone': '13700000001', 'password': 'integration-test-only'})['status'], 200)
         self.addCleanup(self.cleanup_services)
 
     def cleanup_services(self):

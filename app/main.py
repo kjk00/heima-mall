@@ -22,8 +22,9 @@ from app.config import load_environment
 from app.errors import MallError
 from app.media import media_file, media_bytes
 from app.storage import ObjectStorage
-from app.routes import openapi_document, ROUTES
+from app.routes import openapi_document, ROUTES, ORDER_ID_PATTERN, ORDER_ID_MAX_LENGTH, operation_id
 from app.request_guard import RequestGuard
+from app.request_client import request_scheme
 from app.search import SearchEngine, sync_enabled
 from app.schemas import (AdminProductInput, AdminProductUpdateInput, CartInput, CheckoutInput,
                          ImageUploadInput, LoginInput, ProductStatusInput, QuantityInput,
@@ -34,6 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 COOKIE = 'heima_session'
 ProductId = Annotated[int, APIPath(ge=1, le=2**63 - 1)]
 UserId = Annotated[int, APIPath(ge=1, le=2**63 - 1)]
+OrderId = Annotated[str, APIPath(min_length=1, max_length=ORDER_ID_MAX_LENGTH, pattern=ORDER_ID_PATTERN)]
 
 async def get_connection(request: Request):
     async with request.app.state.database.connection() as connection:
@@ -147,7 +149,7 @@ def create_app(database_path: str | Path | None=None):
             if request.headers.get('x-requested-with') != 'HeimaMall':
                 return secure(JSONResponse({'detail': '请求缺少 X-Requested-With: HeimaMall 标头'}, status_code=403))
             try:
-                same_origin = not origin or (urlsplit(origin).scheme, urlsplit(origin).netloc) == (request.url.scheme, request.url.netloc)
+                same_origin = not origin or (urlsplit(origin).scheme, urlsplit(origin).netloc) == (request_scheme(request, request.url.scheme), request.url.netloc)
             except ValueError:
                 same_origin = False
             if not same_origin:
@@ -252,28 +254,24 @@ def create_app(database_path: str | Path | None=None):
         return (await logic.orders(user=user, connection=connection, page=page, page_size=page_size))
 
     @application.get('/api/orders/{order_id}', tags=['订单'])
-    async def order(order_id: str, user: User, connection: Connection):
+    async def order(order_id: OrderId, user: User, connection: Connection):
         return (await logic.order(order_id=order_id, user=user, connection=connection))
 
     @application.post('/api/orders/{order_id}/pay', tags=['订单'])
-    async def pay(order_id: str, user: User, connection: Connection):
+    async def pay(order_id: OrderId, user: User, connection: Connection):
         return (await commerce.pay(order_id=order_id, user=user, connection=connection))
 
     @application.post('/api/orders/{order_id}/cancel', tags=['订单'])
-    async def cancel(order_id: str, user: User, connection: Connection):
+    async def cancel(order_id: OrderId, user: User, connection: Connection):
         return (await commerce.cancel(order_id=order_id, user=user, connection=connection))
 
     @application.post('/api/orders/{order_id}/receive', tags=['订单'])
-    async def receive(order_id: str, user: User, connection: Connection):
+    async def receive(order_id: OrderId, user: User, connection: Connection):
         return (await commerce.receive(order_id, user, connection))
 
     @application.get('/api/admin/setup', tags=['后台登录'])
     async def admin_setup_status(request: Request, connection: Connection):
         return (await admin.admin_setup_status(request, connection))
-
-    @application.post('/api/admin/setup', status_code=201, tags=['后台登录'])
-    async def admin_setup(payload: RegisterInput, response: Response, request: Request, connection: Connection):
-        return (await admin.admin_setup(payload, response, request, connection))
 
     @application.post('/api/admin/auth/login', tags=['后台登录'])
     async def admin_login(payload: LoginInput, response: Response, request: Request, connection: Connection):
@@ -320,15 +318,15 @@ def create_app(database_path: str | Path | None=None):
         return (await admin.admin_orders(user, connection, **admin_query(request, 'admin_orders')))
 
     @application.get('/api/admin/orders/{order_id}', tags=['后台订单'])
-    async def admin_order(order_id: str, user: Admin, connection: Connection):
+    async def admin_order(order_id: OrderId, user: Admin, connection: Connection):
         return (await admin.admin_order(order_id, user, connection))
 
     @application.post('/api/admin/orders/{order_id}/ship', tags=['后台订单'])
-    async def admin_ship_order(order_id: str, payload: ShipmentInput, user: Admin, connection: Connection):
+    async def admin_ship_order(order_id: OrderId, payload: ShipmentInput, user: Admin, connection: Connection):
         return (await admin.admin_ship_order(order_id, payload, user, connection))
 
     @application.post('/api/admin/orders/{order_id}/cancel', tags=['后台订单'])
-    async def admin_cancel_order(order_id: str, user: Admin, connection: Connection):
+    async def admin_cancel_order(order_id: OrderId, user: Admin, connection: Connection):
         return (await admin.admin_cancel_order(order_id, user, connection))
 
     @application.get('/api/admin/users', tags=['后台用户'])
@@ -357,7 +355,7 @@ def create_app(database_path: str | Path | None=None):
             elif name=='response': annotation=Response
             elif name=='request': annotation=Request
             elif name in path_names:
-                annotation=str if name=='order_id' else Annotated[int,APIPath(ge=1,le=2**63-1)]
+                annotation=OrderId if name=='order_id' else Annotated[int,APIPath(ge=1,le=2**63-1)]
             elif name=='kind':
                 annotation=str;default=Query('comments',pattern='^(comments|reviews)$')
             elif name=='q':
@@ -372,14 +370,28 @@ def create_app(database_path: str | Path | None=None):
                 default=Query(param.default,ge=0 if name in {'after_id','before_id'} else 1,le=50 if name=='page_size' else 2**63-1)
             parameters.append(inspect.Parameter(name,inspect.Parameter.KEYWORD_ONLY,default=default,annotation=annotation))
         endpoint.__signature__=inspect.Signature(parameters)
-        endpoint.__name__=route.operation
+        endpoint.__name__=operation_id(route.method, route.path)
         return endpoint
     for route in ROUTES:
         if route.module:
-            application.add_api_route(route.path,feature_endpoint(route),methods=[route.method],status_code=route.status,tags=[route.tag],summary=route.summary)
+            application.add_api_route(route.path,feature_endpoint(route),methods=[route.method],status_code=route.status,tags=[route.tag],summary=route.summary,operation_id=operation_id(route.method, route.path))
     application.state.login_attempts = []
     application.state.captcha_attempts = []
     application.state.login_lock = threading.Lock()
     application.state.dummy_password = hash_password(secrets.token_urlsafe(24))
     return application
-app = create_app()
+
+
+class LazyApplication:
+    """Compatibility ASGI entry point; importing the module opens no pools."""
+    def __init__(self):
+        self.application = None
+
+    async def __call__(self, scope, receive, send):
+        # No await before assignment: a single ASGI loop cannot initialize twice.
+        if self.application is None:
+            self.application = create_app()
+        await self.application(scope, receive, send)
+
+
+app = LazyApplication()

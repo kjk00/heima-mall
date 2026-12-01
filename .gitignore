@@ -1,4 +1,7 @@
 .venv/
+venv/
+.idea/
+.local/
 __pycache__/
 .pytest_cache/
 *.py[cod]
@@ -23,6 +26,12 @@ data/*.db*
 /reports/enterprise-coverage-summary.txt
 /reports/enterprise-quality-results.json
 /reports/frontend-stress.html
+# Keep human-readable reports; regenerate bulky run artifacts locally.
+/reports/**
+!/reports/**/
+!/reports/**/*.md
+# This machine-specific Markdown report may contain private diagnostics.
+/reports/blackbox-whitebox-test-report.md
 .DS_Store
 backups/
 docker-data/

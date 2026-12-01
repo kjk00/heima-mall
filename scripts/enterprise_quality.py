@@ -7,6 +7,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from http.cookies import SimpleCookie
 import io
 import json
 import logging
@@ -27,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 from app.routes import ROUTES
 from app.security import hash_password, token_hash
 from app.server import MallApplication
+from manage_admin import assign_admin
 from tests.client import Client
 
 
@@ -122,9 +124,20 @@ class AcceptanceTests(unittest.TestCase):
         with patch.dict(os.environ, {'COOKIE_SECURE': '1'}):
             response = self.client.login('13900000001', 'enterprise-test-only')
         self.assertEqual(response['status'], 200)
-        cookie = next(v for k, v in response['headers'] if k.lower() == 'set-cookie').lower()
-        for attribute in ('httponly', 'secure', 'samesite=lax', 'path=/'):
-            self.assertIn(attribute, cookie)
+        session_cookies = []
+        for name, value in response['headers']:
+            if name.lower() == 'set-cookie':
+                parsed = SimpleCookie(value)
+                if 'heima_session' in parsed:
+                    session_cookies.append(parsed['heima_session'])
+        self.assertEqual(len(session_cookies), 1, '登录响应必须包含唯一的 heima_session Cookie')
+        cookie = session_cookies[0]
+        self.assertTrue(cookie.value, '登录会话 Cookie 不能为空')
+        self.assertGreater(int(cookie['max-age'] or 0), 0, '登录会话 Cookie 必须具有正数有效期')
+        self.assertTrue(cookie['httponly'])
+        self.assertTrue(cookie['secure'])
+        self.assertEqual(cookie['samesite'].lower(), 'lax')
+        self.assertEqual(cookie['path'], '/')
         replay = Client(self.app)
         replay.cookies = dict(self.client.cookies)
         self.assertEqual(self.client.post('/api/auth/logout')['status'], 200)
@@ -135,14 +148,36 @@ class AcceptanceTests(unittest.TestCase):
             self.assertEqual(self.client.login('13900000001', 'incorrect-password')['status'], 401)
         self.assertEqual(self.client.login('13900000001', 'incorrect-password')['status'], 429)
 
-    def test_admin_setup_revokes_preexisting_customer_session(self):
+    def test_admin_provisioning_cli_revokes_preexisting_customer_session(self):
         replay = Client(self.app)
         replay.cookies = dict(self.client.cookies)
-        response = self.client.post('/api/admin/setup', {'name': '初始化管理员', 'phone': '13900000001', 'password': 'enterprise-test-only'})
-        self.assertEqual(response['status'], 201)
-        self.assertEqual(self.client.get('/api/admin/auth/me')['status'], 200)
+        with self.app.state.database.connection() as connection:
+            assign_admin(connection, '13900000001', super_admin=True)
         self.assertEqual(replay.get('/api/admin/auth/me')['status'], 401,
                          '升级前的顾客Cookie获得了管理员权限；应撤销旧会话')
+        self.assertEqual(self.client.get('/api/auth/me')['status'], 401)
+        response = self.client.login('13900000001', 'enterprise-test-only', admin=True)
+        self.assertEqual(response['status'], 200)
+        self.assertTrue(response['json']['is_super_admin'])
+        self.assertEqual(self.client.get('/api/admin/auth/me')['status'], 200)
+
+    def test_admin_setup_cannot_be_claimed_through_loopback_proxy(self):
+        guest = Client(self.app)
+        self.assertEqual(guest.get('/api/admin/setup')['json'],
+                         {'setup_required': True, 'can_setup': False})
+        payload = {'name': '远程抢占管理员', 'phone': '13900000009', 'password': 'enterprise-test-only'}
+        with self.app.state.database.connection() as connection:
+            before_users = [tuple(row) for row in connection.execute('SELECT * FROM users ORDER BY id')]
+            before_sessions = [tuple(row) for row in connection.execute('SELECT * FROM sessions ORDER BY token_hash')]
+        for headers in ({}, {'X-Forwarded-For': '198.51.100.23'},
+                        {'X-Forwarded-For': '127.0.0.1', 'Forwarded': 'for=127.0.0.1'}):
+            with self.subTest(headers=headers):
+                response = guest.post('/api/admin/setup', payload, headers=headers, remote_addr='127.0.0.1')
+                self.assertIn(response['status'], {404, 405})
+                self.assertFalse(any(name.lower() == 'set-cookie' for name, _ in response['headers']))
+        with self.app.state.database.connection() as connection:
+            self.assertEqual([tuple(row) for row in connection.execute('SELECT * FROM users ORDER BY id')], before_users)
+            self.assertEqual([tuple(row) for row in connection.execute('SELECT * FROM sessions ORDER BY token_hash')], before_sessions)
 
     def test_checkout_idempotency_replay_same_payload(self):
         order_id = self.order()

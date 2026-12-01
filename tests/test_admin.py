@@ -34,8 +34,8 @@ class AdminIntegrationTests(unittest.TestCase):
         self.customer_id = result['json']['id']
         self.manager = Client(self.app)
         self.admin_credentials = {'name': '管理员', 'phone': '13900139000', 'password': 'admin123456'}
-        result = self.manager.post('/api/admin/setup', self.admin_credentials)
-        self.assertEqual(result['status'], 201, result)
+        result = self.manager.provision_admin(self.admin_credentials)
+        self.assertEqual(result['status'], 200, result)
         self.admin_id = result['json']['id']
 
     def product_payload(self, **changes):
@@ -81,10 +81,11 @@ class AdminIntegrationTests(unittest.TestCase):
                 result = client.request(route.method, path)
                 self.assertEqual(result['status'], expected, (route.method, path, result))
 
-    def test_bootstrap_is_once_only_and_normal_login_cannot_gain_admin(self):
+    def test_http_setup_is_removed_and_normal_login_cannot_gain_admin(self):
         status = self.manager.get('/api/admin/setup')['json']
         self.assertFalse(status['setup_required'])
-        self.assertEqual(self.manager.post('/api/admin/setup', self.admin_credentials)['status'], 409)
+        self.assertFalse(status['can_setup'])
+        self.assertIn(self.manager.post('/api/admin/setup', self.admin_credentials)['status'], {404, 405})
         self.assertEqual(self.customer.get('/api/auth/me')['json']['role'], 'customer')
         self.assertEqual(self.customer.login(self.customer_credentials['phone'], self.customer_credentials['password'], admin=True)['status'], 403)
         self.assertEqual(self.customer.post('/api/auth/register', dict(self.customer_credentials, role='admin'))['status'], 422)
@@ -95,19 +96,20 @@ class AdminIntegrationTests(unittest.TestCase):
         self.assertEqual(result['json']['role'], 'admin')
         self.assertNotIn('password_hash', result['json'])
 
-    def test_bootstrap_requires_local_peer_and_existing_account_password(self):
+    def test_http_setup_never_promotes_an_existing_customer(self):
         app = MallApplication(self.path / 'setup.db')
         client = Client(app)
-        self.assertEqual(client.post('/api/admin/setup', self.admin_credentials, remote_addr='192.168.1.10')['status'], 403)
+        self.assertIn(client.post('/api/admin/setup', self.admin_credentials, remote_addr='192.168.1.10')['status'], {404, 405})
         existing = client.post('/api/auth/register', self.customer_credentials)['json']
         result = client.post('/api/admin/setup', dict(self.customer_credentials, password='wrongpassword'))
-        self.assertEqual(result['status'], 401)
+        self.assertIn(result['status'], {404, 405})
         result = client.post('/api/admin/setup', self.customer_credentials)
-        self.assertEqual(result['status'], 201)
-        self.assertEqual(result['json']['id'], existing['id'])
-        self.assertEqual(result['json']['role'], 'admin')
+        self.assertIn(result['status'], {404, 405})
+        current = client.get('/api/auth/me')['json']
+        self.assertEqual(current['id'], existing['id'])
+        self.assertEqual(current['role'], 'customer')
 
-    def test_concurrent_bootstrap_creates_only_one_administrator(self):
+    def test_concurrent_http_setup_creates_no_administrators(self):
         app = MallApplication(self.path / 'race.db')
         barrier = threading.Barrier(2)
 
@@ -118,9 +120,10 @@ class AdminIntegrationTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(initialize, phone) for phone in ('13900139001', '13900139002')]
             results = [future.result() for future in futures]
-        self.assertEqual(sorted(result['status'] for result in results), [201, 409])
+        self.assertTrue(all(result['status'] in {404, 405} for result in results), results)
         with app.state.database.connection() as connection:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0], 1)
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM users').fetchone()[0], 0)
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM sessions').fetchone()[0], 0)
 
     def test_create_and_edit_product_changes_real_storefront_and_cart(self):
         product = self.create_product()
@@ -289,7 +292,7 @@ class AdminIntegrationTests(unittest.TestCase):
         payload = CheckoutInput(recipient='用户', phone='13800138000', address='上海市测试路100号', idempotency_key='stale-identity-order-key')
         with self.app.state.database.connection() as connection:
             with self.assertRaises(MallError) as error:
-                asyncio.run(logic.checkout(payload, user, SyncConnectionAdapter(connection)))
+                asyncio.run(self.app.state.commerce.checkout(payload, user, SyncConnectionAdapter(connection)))
             self.assertEqual(error.exception.status_code, 403)
             self.assertEqual(connection.execute('SELECT COUNT(*) FROM orders').fetchone()[0], 0)
             self.assertEqual(connection.execute('SELECT stock FROM products WHERE id=1').fetchone()[0], 80)

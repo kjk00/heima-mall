@@ -18,6 +18,7 @@ import jwt
 
 from app.async_contract import transaction
 from app.errors import MallError
+from app.request_client import client_host
 from app.security import hash_password_async, token_hash
 
 ACCESS_COOKIE = 'heima_access'
@@ -173,9 +174,10 @@ def set_tokens(response, access, refresh):
 
 
 def clear_tokens(response):
-    response.delete_cookie(ACCESS_COOKIE, path='/')
-    response.delete_cookie(REFRESH_COOKIE, path='/api/auth')
-    response.delete_cookie(STATE_COOKIE, path='/api/auth/wechat')
+    secure = os.getenv('COOKIE_SECURE') == '1'
+    response.delete_cookie(ACCESS_COOKIE, path='/', secure=secure)
+    response.delete_cookie(REFRESH_COOKIE, path='/api/auth', secure=secure)
+    response.delete_cookie(STATE_COOKIE, path='/api/auth/wechat', secure=secure)
 
 
 async def _session(service, user_id, connection):
@@ -220,7 +222,7 @@ async def sms_send(payload, request):
     service = request.app.state.auth_mvp
     if not service.sms_enabled:
         raise MallError(503, '短信登录尚未配置，请使用账号密码登录')
-    host = request.client.host if request.client else 'unknown'
+    host = client_host(request)
     service.limit('send-ip:' + host, count=5)
     service.limit('send-phone-minute:' + payload.phone, count=1)
     service.limit('send-phone-hour:' + payload.phone, count=10, seconds=3600)
@@ -299,7 +301,7 @@ async def sms_login(payload, request, response, connection):
     service = request.app.state.auth_mvp
     if not service.sms_enabled:
         raise MallError(503, '短信登录尚未配置，请使用账号密码登录')
-    service.limit('login:' + (request.client.host if request.client else 'unknown'), count=20)
+    service.limit('login:' + client_host(request), count=20)
     digest = service.code_digest(payload.phone, payload.code)
     with service.lock:
         challenge = service.codes.get(payload.phone)
@@ -318,7 +320,7 @@ async def wechat_start(request, response):
     service = request.app.state.auth_mvp
     if not service.wechat_enabled:
         raise MallError(503, '微信登录尚未配置，请使用其他登录方式')
-    service.limit('wechat:' + (request.client.host if request.client else 'unknown'), count=10)
+    service.limit('wechat:' + client_host(request), count=10)
     state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
     now = time.monotonic()
     with service.lock:

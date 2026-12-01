@@ -51,11 +51,21 @@ class FastAPIAdapterTests(unittest.TestCase):
         credentials = {'name': '管理员', 'phone': '13800138000', 'password': 'test123456'}
         self.assertEqual(self.client.post('/api/auth/register', json=credentials, headers=self.headers).status_code, 201)
         self.assertEqual(self.client.get('/api/admin/products').status_code, 403)
-        # Provision a fixture directly; bootstrap's loopback checks are exercised by WSGI tests.
-        async def promote():
-            async with self.client.app.state.database.connection() as connection:
-                await connection.execute("UPDATE users SET role='admin',is_super_admin=1 WHERE phone=?", (credentials['phone'],))
-        self.client.portal.call(promote)
+        from app.database import Database
+        from manage_admin import assign_admin
+        database = Database(self.client.app.state.database.path)
+        with database.connection() as connection:
+            assign_admin(connection, credentials['phone'], super_admin=True)
+        self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+        captcha = self.client.get('/api/auth/captcha').json()
+        with database.connection() as connection:
+            code = connection.execute('SELECT code FROM login_captchas WHERE id=?',
+                                      (captcha['captcha_id'],)).fetchone()['code']
+        logged_in = self.client.post('/api/admin/auth/login', json={
+            'phone': credentials['phone'], 'password': credentials['password'],
+            'captcha_id': captcha['captcha_id'], 'captcha_code': code,
+        }, headers=self.headers)
+        self.assertEqual(logged_in.status_code, 200, logged_in.text)
         self.assertEqual(self.client.get('/admin').status_code, 200)
         self.assertEqual(self.client.get('/api/admin/products?page=0').status_code, 422)
         from app.routes import EXAMPLES

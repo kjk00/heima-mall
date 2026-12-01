@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+from app.refund_status import REFUND_STATUS_BACKFILL, REFUND_STATUS_VALUES
 
 ROOT = Path(__file__).resolve().parent.parent
 SESSION_ADDITIONS = {
@@ -104,12 +105,13 @@ class MySQLConnection:
             result = self.execute(sql, values)
         return result
 
-    def begin_transaction(self):
+    def begin_transaction(self, serialized=True):
         self.execute('START TRANSACTION')
         # Existing business operations depend on SQLite BEGIN IMMEDIATE's
         # serial write contract. An InnoDB row lock preserves it across workers,
         # rather than relying on a process-local Python lock.
-        self.execute('SELECT id FROM mall_transaction_guard WHERE id=1 FOR UPDATE')
+        if serialized:
+            self.execute('SELECT id FROM mall_transaction_guard WHERE id=1 FOR UPDATE')
 
     def close(self):
         self.raw.close()
@@ -173,6 +175,10 @@ class MySQLDatabase:
                                         (self.name, 'orders', 'request_hash')).fetchone()
             if not exists:
                 connection.execute("ALTER TABLE orders ADD COLUMN request_hash VARCHAR(64) NOT NULL DEFAULT ''")
+            if not connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
+                    (self.name, 'orders', 'refund_status')).fetchone():
+                connection.execute("ALTER TABLE orders ADD COLUMN refund_status VARCHAR(16) NOT NULL DEFAULT 'none' CHECK(refund_status IN " + REFUND_STATUS_VALUES + ")")
+            connection.execute(REFUND_STATUS_BACKFILL)
             for column, ddl in (('detail_html', "TEXT NOT NULL DEFAULT ('')"), ('params_json', "TEXT NOT NULL DEFAULT ('[]')")):
                 exists = connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
                                             (self.name, 'products', column)).fetchone()

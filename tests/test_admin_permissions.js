@@ -6,7 +6,7 @@ const elements = new Map();
 function element(selector) {
   if (!elements.has(selector)) elements.set(selector, {
     hidden:false,innerHTML:'',value:'',textContent:'',disabled:false,open:false,style:{},dataset:{},
-    addEventListener(){},setAttribute(){},removeAttribute(){},querySelector:element,querySelectorAll(){return[];},
+    listeners:{},addEventListener(type,handler){this.listeners[type]=handler;},setAttribute(){},removeAttribute(){},querySelector:element,querySelectorAll(){return[];},
     classList:{add(){},remove(){},toggle(){}},matches(){return false;},showPopover(){},hidePopover(){},
     close(){this.open=false;},elements:new Proxy({}, {get:()=>element('field')}),
   });
@@ -14,15 +14,60 @@ function element(selector) {
 }
 let responseStatus = 200;
 let responseData;
+let responseOverrides;
+const requests=[];
 const context = vm.createContext({
   document:{querySelector:element,getElementById:id=>element('#'+id),querySelectorAll:selector=>selector==='[data-store-action="new"]'?[element('new-store')]:[],addEventListener(){},body:{style:{}}},
   window:{addEventListener(){}},location:{hash:'',pathname:'/admin'},history:{replaceState(){}},
   URLSearchParams,setInterval(){},setTimeout(){},clearTimeout(){},
-  fetch:async()=>({ok:responseStatus<400,status:responseStatus,json:async()=>responseData}),
+  FormData:class {constructor(form){this.form=form;} *[Symbol.iterator](){yield* Object.entries(this.form.fields||{});}},
+  fetch:async(path,options={})=>{
+    requests.push({path,options});
+    const response=responseOverrides?.[path]||{status:responseStatus,data:responseData};
+    return {ok:response.status<400,status:response.status,json:async()=>response.data};
+  },
 });
 vm.runInContext(fs.readFileSync('app/static/admin.js','utf8'),context);
 async function run(code){return vm.runInContext(code,context);}
 (async()=>{
+  await run('configureAuth(true)');
+  assert.equal(element('#admin-auth-form').hidden,true);
+  assert.equal(element('#admin-auth-retry').hidden,false);
+  assert.match(element('#admin-auth-note').textContent,/manage_admin\.py.*--super-admin/);
+  assert.match(element('#admin-auth-description').textContent,/服务器终端/);
+  const beforeBlockedSubmit=requests.length;
+  await element('#admin-auth-form').listeners.submit({preventDefault(){},target:{}});
+  assert.equal(requests.length,beforeBlockedSubmit,'The hidden setup form must not send any HTTP request');
+
+  responseOverrides={
+    '/api/admin/setup':{status:200,data:{setup_required:false,can_setup:false}},
+    '/api/admin/auth/me':{status:401,data:{detail:'请先登录'}},
+    '/api/auth/captcha':{status:200,data:{captcha_id:'retry-captcha',image:'test-image'}},
+  };
+  const beforeRetry=requests.length;
+  await element('#admin-auth-retry').listeners.click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(await run('state.setupRequired'),false);
+  assert.equal(element('#admin-auth-form').hidden,false);
+  assert.equal(element('#admin-auth-retry').hidden,true);
+  assert.equal(element('#admin-auth-retry').disabled,false);
+  assert(requests.slice(beforeRetry).some(request=>request.path==='/api/admin/setup'));
+  assert(!requests.slice(beforeRetry).some(request=>request.options.method==='POST'));
+  responseOverrides=undefined;
+
+  responseStatus=401;responseData={detail:'账号或密码不正确'};
+  await run('configureAuth(false)');
+  assert.equal(element('#admin-auth-form').hidden,false);
+  const beforeLogin=requests.length;
+  await element('#admin-auth-form').listeners.submit({preventDefault(){},target:{
+    fields:{phone:'13900000001',password:'test-only',captcha_id:'test-captcha',captcha_code:'ABCD'},
+    reset(){},
+  }});
+  const posted=requests.slice(beforeLogin).filter(request=>request.options.method==='POST');
+  assert.deepEqual(posted.map(request=>request.path),['/api/admin/auth/login']);
+  assert(!requests.some(request=>request.path==='/api/admin/setup'&&request.options.method==='POST'));
+  await new Promise(resolve=>setImmediate(resolve));
+  responseStatus=200;
   await run("state.user={id:1,name:'最高管理员',role:'admin',is_active:1,is_super_admin:1}");
   responseData={categories:['数码','家居'],images:[],stores:[{id:2,name:'数码店',is_active:1},{id:3,name:'家居店',is_active:1}]};
   await run('loadOptions()');

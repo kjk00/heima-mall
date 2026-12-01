@@ -13,7 +13,7 @@ class StoreTests(unittest.TestCase):
         self.user=Client(self.app);self.other=Client(self.app);self.manager=Client(self.app);self.guest=Client(self.app)
         self.user.post('/api/auth/register',{'phone':'13800138000','name':'用户甲','password':'test123456'})
         self.other.post('/api/auth/register',{'phone':'13900139000','name':'用户乙','password':'test123456'})
-        self.manager.post('/api/admin/setup',{'phone':'13700137000','name':'平台管理员','password':'test123456'})
+        self.manager.provision_admin({'phone':'13700137000','name':'平台管理员','password':'test123456'})
 
     def ok(self,r,status=200):
         self.assertEqual(r['status'],status,r);return r['json']

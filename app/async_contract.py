@@ -26,9 +26,9 @@ class SyncConnectionAdapter:
     async def executemany(self, sql, parameters):
         return self.connection.executemany(sql, parameters)
 
-    async def begin_transaction(self):
+    async def begin_transaction(self, serialized=True):
         if hasattr(self.connection, 'begin_transaction'):
-            self.connection.begin_transaction()
+            self.connection.begin_transaction(serialized=serialized)
         else:
             self.connection.execute('BEGIN IMMEDIATE')
 
@@ -50,6 +50,8 @@ class SyncConnectionAdapter:
         return None
 
     async def lock_coupon(self, coupon_id):
+        if hasattr(self.connection, 'begin_transaction'):
+            return self.connection.execute('SELECT id FROM coupons WHERE id=? FOR UPDATE', (coupon_id,)).fetchone()
         return None
 
     async def lock_products(self, product_ids):
@@ -60,12 +62,15 @@ class SyncConnectionAdapter:
 
 
 @asynccontextmanager
-async def transaction(connection):
+async def transaction(connection, *, serialized=True):
     if hasattr(connection, 'atomic'):
-        async with connection.atomic(serialized=True):
+        async with connection.atomic(serialized=serialized):
             yield
         return
-    await connection.begin_transaction()
+    if serialized:
+        await connection.begin_transaction()
+    else:
+        await connection.begin_transaction(serialized=False)
     try:
         yield
         await connection.commit()

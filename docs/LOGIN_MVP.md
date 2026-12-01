@@ -31,7 +31,7 @@ SQLite、同步 MySQL、异步 MySQL 都通过增量迁移新增 credentials 并
 
 短信中继契约：POST JSON {phone,code,expires_in}，请求头 Authorization: Bearer <SMS_GATEWAY_TOKEN>；中继应真正向供应商提交短信，仅在供应商已接受时返回 HTTP 200，其他状态均视为发送失败。这里提供中继接入，不内置任何供应商账号，也没有执行真实短信发送。
 
-启动本阶段请使用单工作进程：.venv/bin/python run.py --backend fastapi --workers 1。这条限制覆盖 README 的一般多 worker 运行示例：验证码、发送/尝试限流及 OAuth challenge 是有界单进程临时内存，服务重启后失效。不能将该 MVP 宣称为多进程/多机短信认证；扩展前须迁移到具备原子消费/全局限流的共享存储。WSGI 在单进程内用锁保护线程共享状态。
+启动请使用单工作进程：`.venv/bin/python run.py --backend fastapi --workers 1`。所有认证、图片并发及请求准入限流都要求单进程，即使短信和微信未启用，启动脚本也会拒绝其他 worker 数量。验证码、发送/尝试限流及 OAuth challenge 是有界单进程临时内存，服务重启后失效。不能将该 MVP 宣称为多进程/多机短信认证；扩展前须迁移到具备原子消费/全局限流的共享存储。WSGI 在单进程内用锁保护线程共享状态。
 
 ## 接口与浏览器流程
 

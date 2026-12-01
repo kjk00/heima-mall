@@ -4,7 +4,21 @@ import json
 import re
 from urllib.parse import parse_qs
 
-from app.routes import ROUTES
+from app.routes import ROUTES, ORDER_ID_PATTERN
+from app.errors import MallError
+
+
+ORDER_PATHS = [(route.method, re.compile('^' + re.sub(r'\{order_id\}', r'(?P<order_id>[^/]+)', route.path) + '$'))
+               for route in ROUTES if '{order_id}' in route.path]
+
+
+def validate_order_path(method, path):
+    for route_method, pattern in ORDER_PATHS:
+        if route_method != ('GET' if method == 'HEAD' else method):
+            continue
+        match = pattern.fullmatch(path)
+        if match and not re.fullmatch(ORDER_ID_PATTERN, match['order_id']):
+            raise MallError(422, '订单编号必须为1–40位英文字母、数字、下划线或连字符')
 
 
 class RequestGuard:
@@ -25,6 +39,10 @@ class RequestGuard:
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http' or not scope['path'].startswith('/api/'):
             return await self.app(scope, receive, send)
+        try:
+            validate_order_path(scope['method'], scope['path'])
+        except MallError as error:
+            return await self.reject(send, error.status_code, error.detail)
         try:
             parse_qs(scope.get('query_string', b'').decode('utf-8'), max_num_fields=20)
         except (ValueError, UnicodeError):

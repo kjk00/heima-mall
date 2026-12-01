@@ -20,10 +20,13 @@ from app.database import Database
 from app.cache import CatalogCache
 from app.config import load_environment
 from app.async_contract import SyncConnectionAdapter
+from app.commerce import Commerce
 from app.errors import MallError
 from app.media import media_file, media_bytes
 from app.storage import ObjectStorage
 from app.routes import ROUTES, openapi_document
+from app.request_guard import validate_order_path
+from app.request_client import request_scheme
 from app.schemas import number, text
 from app.search import SearchEngine
 from app.security import hash_password
@@ -51,8 +54,8 @@ class CookieResponse:
             cookie[key]['secure'] = True
         self.headers.append(('Set-Cookie', cookie[key].OutputString()))
 
-    def delete_cookie(self, key, path='/'):
-        self.set_cookie(key, '', max_age=0, httponly=True, path=path)
+    def delete_cookie(self, key, path='/', secure=False):
+        self.set_cookie(key, '', max_age=0, httponly=True, secure=secure, path=path)
 
 
 class MallApplication:
@@ -70,6 +73,7 @@ class MallApplication:
         self.state.storage = ObjectStorage.from_environment(self.state.media_root)
         self.state.photo_search = photo_search.PhotoSearch.from_environment()
         self.state.auth_mvp = auth_mvp.AuthService()
+        self.state.commerce = Commerce()
         self.routes = [(route, re.compile('^' + re.sub(r'\{(\w+)\}', r'(?P<\1>[^/]+)', route.path) + '$')) for route in ROUTES]
 
     def __call__(self, environ, start_response):
@@ -125,12 +129,16 @@ class MallApplication:
         origin = environ.get('HTTP_ORIGIN')
         if origin:
             parsed = urlsplit(origin)
-            if (parsed.scheme, parsed.netloc) != (environ.get('wsgi.url_scheme', 'http'), environ.get('HTTP_HOST')):
+            request = SimpleNamespace(client=SimpleNamespace(host=environ.get('REMOTE_ADDR')),
+                                      headers={'x-forwarded-proto': environ.get('HTTP_X_FORWARDED_PROTO')})
+            scheme = request_scheme(request, environ.get('wsgi.url_scheme', 'http'))
+            if (parsed.scheme, parsed.netloc) != (scheme, environ.get('HTTP_HOST')):
                 raise MallError(403, '不允许跨站提交请求')
 
     def dispatch(self, environ, response):
         path = environ.get('PATH_INFO', '/')
         method = environ.get('REQUEST_METHOD', 'GET')
+        validate_order_path(method, path)
         matched_path = False
         for route, pattern in self.routes:
             match = pattern.fullmatch(path)
@@ -150,7 +158,7 @@ class MallApplication:
                                                for key, value in environ.items() if key.startswith('HTTP_')})
             if route.admin:
                 with self.state.database.connection() as auth_connection:
-                    asyncio.run(admin.current_admin(request, SyncConnectionAdapter(auth_connection)))
+                    admin_user = asyncio.run(admin.current_admin(request, SyncConnectionAdapter(auth_connection)))
             arguments = match.groupdict()
             for identifier in ('product_id', 'user_id', 'address_id', 'coupon_id', 'refund_id', 'comment_id', 'conversation_id','store_id'):
                 if identifier in arguments:
@@ -191,7 +199,9 @@ class MallApplication:
             if route.operation in {'admin_products', 'admin_orders', 'admin_users'}:
                 arguments.update(admin.query_arguments(query, route.operation))
             module = {'shops': shops, 'features': features, 'photo_search': photo_search, 'auth_mvp': auth_mvp}.get(route.module)
-            handler = getattr(module or (admin if route.operation.startswith('admin_') else logic), route.operation)
+            target = module or (self.state.commerce if route.operation in Commerce.OPERATIONS
+                                else admin if route.operation.startswith('admin_') else logic)
+            handler = getattr(target, route.operation)
             parameters = inspect.signature(handler).parameters
             if route.module:
                 if 'store_id' in parameters and 'store_id' not in arguments:
@@ -207,7 +217,7 @@ class MallApplication:
                     if arguments['kind'] not in {'comments','reviews'}: raise MallError(422,'评论类型不正确')
             with self.state.database.connection() as connection:
                 if route.admin:
-                    arguments['user'] = asyncio.run(admin.current_admin(request, SyncConnectionAdapter(connection)))
+                    arguments['user'] = admin_user
                 elif route.auth:
                     arguments['user'] = asyncio.run(logic.current_user(request, SyncConnectionAdapter(connection)))
                 if 'connection' in parameters:

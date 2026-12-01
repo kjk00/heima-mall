@@ -17,7 +17,7 @@ class AdminPermissionTests(unittest.TestCase):
         self.path = Path(self.directory.name) / 'mall.db'
         self.app = MallApplication(self.path)
         self.root = Client(self.app)
-        self.root.post('/api/admin/setup', {'name':'终端管理员','phone':'13800138000','password':'test123456'})
+        self.root.provision_admin({'name':'终端管理员','phone':'13800138000','password':'test123456'})
         self.shop = self.manager('13900139000', 2)
         self.other_shop = self.manager('13700137000', 3)
         self.customer = Client(self.app)

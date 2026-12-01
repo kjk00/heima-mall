@@ -6,6 +6,31 @@ from urllib.parse import urlsplit
 from wsgiref.util import setup_testing_defaults
 
 
+async def provision_async_admin(client, database_path, credentials):
+    """Provision an ASGI fixture through registration, local CLI grant and login."""
+    from app.database import Database
+    from manage_admin import assign_admin
+    registered = await client.post('/api/auth/register', json=credentials)
+    if registered.status_code != 201:
+        raise AssertionError(f'Administrator fixture registration failed: {registered.text}')
+    database = Database(database_path)
+    with database.connection() as connection:
+        assign_admin(connection, credentials['phone'], super_admin=True)
+    if (await client.get('/api/auth/me')).status_code != 401:
+        raise AssertionError('Local administrator assignment did not revoke the old session')
+    captcha = (await client.get('/api/auth/captcha')).json()
+    with database.connection() as connection:
+        code = connection.execute('SELECT code FROM login_captchas WHERE id=?',
+                                  (captcha['captcha_id'],)).fetchone()['code']
+    logged_in = await client.post('/api/admin/auth/login', json={
+        'phone': credentials['phone'], 'password': credentials['password'],
+        'captcha_id': captcha['captcha_id'], 'captcha_code': code,
+    })
+    if logged_in.status_code != 200:
+        raise AssertionError(f'Administrator fixture login failed: {logged_in.text}')
+    return logged_in
+
+
 class Client:
     def __init__(self, application):
         self.application = application
@@ -56,3 +81,18 @@ class Client:
             code = connection.execute('SELECT code FROM login_captchas WHERE id=?', (captcha['captcha_id'],)).fetchone()['code']
         return self.post('/api/admin/auth/login' if admin else '/api/auth/login',
                          {'phone': phone, 'password': password, 'captcha_id': captcha['captcha_id'], 'captcha_code': code})
+
+    def provision_admin(self, credentials, *, store_id=None, super_admin=True):
+        """Register a real account, grant CLI permissions, then log in again."""
+        from manage_admin import assign_admin
+        registered = self.post('/api/auth/register', credentials)
+        if registered['status'] != 201:
+            raise AssertionError(f'Administrator fixture registration failed: {registered}')
+        with self.application.state.database.connection() as connection:
+            assign_admin(connection, credentials['phone'], store_id, super_admin)
+        if self.get('/api/auth/me')['status'] != 401:
+            raise AssertionError('Local administrator assignment did not revoke the old session')
+        logged_in = self.login(credentials['phone'], credentials['password'], admin=True)
+        if logged_in['status'] != 200:
+            raise AssertionError(f'Administrator fixture login failed: {logged_in}')
+        return logged_in

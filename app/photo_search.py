@@ -5,7 +5,6 @@ from collections import deque
 from contextlib import contextmanager
 import hashlib
 import io
-import ipaddress
 import json
 import os
 import re
@@ -16,6 +15,7 @@ from urllib.parse import urlsplit
 
 from app.errors import MallError
 from app.image_validation import image_extension
+from app.request_client import client_host
 from app.visual_search import await_image_operation, white_background_rgb
 
 MAX_BYTES = 2 * 1024 * 1024
@@ -111,30 +111,7 @@ class PhotoSearch:
             self.shared_limiter = None
 
     def client_host(self, request):
-        peer = getattr(getattr(request, 'client', None), 'host', None) or 'unknown'
-        trusted = os.getenv('PHOTO_SEARCH_TRUSTED_PROXY', '').strip()
-        if not trusted:
-            return peer
-        try:
-            peer_ip = ipaddress.ip_address(peer)
-            networks = [ipaddress.ip_network(value.strip(), strict=False)
-                        for value in trusted.split(',') if value.strip()]
-        except ValueError:
-            return peer
-        if not any(peer_ip in network for network in networks):
-            return peer
-        headers = getattr(request, 'headers', {}) or {}
-        forwarded = headers.get('x-forwarded-for', '')
-        chain = []
-        for value in forwarded.split(','):
-            try:
-                chain.append(ipaddress.ip_address(value.strip()))
-            except ValueError:
-                pass
-        for address in reversed(chain):
-            if not any(address in network for network in networks):
-                return str(address)
-        return peer
+        return client_host(request)
 
     def _shared_reserve(self, host):
         if self.shared_limiter is None:

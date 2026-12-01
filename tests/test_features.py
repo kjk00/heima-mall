@@ -14,7 +14,7 @@ class FeaturesTests(unittest.TestCase):
         self.user=Client(self.app);self.other=Client(self.app);self.admin=Client(self.app);self.guest=Client(self.app)
         self.uid=self.user.post('/api/auth/register',{'phone':'13800138000','name':'用户甲','password':'test123456'})['json']['id']
         self.other.post('/api/auth/register',{'phone':'13900139000','name':'用户乙','password':'test123456'})
-        self.admin.post('/api/admin/setup',{'phone':'13700137000','name':'店铺客服','password':'test123456'})
+        self.admin.provision_admin({'phone':'13700137000','name':'店铺客服','password':'test123456'})
 
     def ok(self,result,status=200):
         self.assertEqual(result['status'],status,result);return result['json']

@@ -7,10 +7,18 @@ dependencies = ["fastapi>=0.115,<1.0", "uvicorn>=0.30,<1.0", "jinja2>=3.1.6,<4.0
 
 [project.optional-dependencies]
 cache = ["redis>=5.0,<7.0"]
+sqlite = ["aiosqlite>=0.20,<1.0"]
+search = ["elasticsearch>=8.19,<9.0", "aio-pika>=9.0,<11.0"]
+mongodb = ["motor>=3.6,<4.0"]
+storage = ["minio>=7.2,<8.0"]
 test = ["httpx>=0.27,<1.0", "aiosqlite>=0.20,<1.0"]
 visual = ["CairoSVG>=2.7,<3.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+cache_dir = ".local/pytest_cache"
+
+[tool.coverage.run]
+data_file = ".local/.coverage"
 

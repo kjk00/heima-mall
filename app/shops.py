@@ -17,14 +17,29 @@ async def store_row(store_id, connection, active=False):
 
 
 async def product_data(row,connection):
-    product=dict(row)
-    product.pop('params_json',None)
-    product.pop('detail_html',None)
-    store=(await store_row(product['store_id'],connection))
-    return product | {'store_name':store['name'],'store_active':store['is_active'],
-        'store_version':store['version'],'store_description':store['description'],
-        'store_phone':store['phone'],'store_shipping_fee':store['shipping_fee'],
-        'free_shipping_threshold':store['free_shipping_threshold']}
+    return (await product_data_many([row],connection))[0]
+
+
+async def product_data_many(rows,connection):
+    """Attach store metadata with one lookup for the complete result page."""
+    rows=list(rows)
+    if not rows:return []
+    store_ids=tuple(dict.fromkeys(row['store_id'] for row in rows))
+    placeholders=','.join('?' for _ in store_ids)
+    stores={row['id']:dict(row) for row in (await connection.execute(
+        f'SELECT * FROM stores WHERE id IN ({placeholders})',store_ids)).fetchall()}
+    products=[]
+    for row in rows:
+        product=dict(row)
+        product.pop('params_json',None)
+        product.pop('detail_html',None)
+        store=stores.get(product['store_id'])
+        if store is None:raise MallError(404,'店铺不存在')
+        products.append(product | {'store_name':store['name'],'store_active':store['is_active'],
+            'store_version':store['version'],'store_description':store['description'],
+            'store_phone':store['phone'],'store_shipping_fee':store['shipping_fee'],
+            'free_shipping_threshold':store['free_shipping_threshold']})
+    return products
 
 
 async def product_detail(row,connection):
@@ -101,7 +116,7 @@ async def admin_stores(user,connection,q='',status='all',page=1,page_size=10):
         (SELECT COUNT(*) FROM products p WHERE p.store_id=s.id AND p.is_active=1) AS active_products,
         (SELECT COUNT(*) FROM orders o WHERE o.store_id=s.id) AS orders,
         (SELECT COALESCE(SUM(o.total),0) FROM orders o WHERE o.store_id=s.id AND o.status='paid'
-        AND NOT EXISTS(SELECT 1 FROM refunds r WHERE r.order_id=o.id AND r.status='approved')) AS revenue
+        AND o.refund_status!='approved') AS revenue
         FROM stores s'''+where+' ORDER BY s.id DESC'
     return (await page_data(connection,sql,tuple(args),page,page_size))
 

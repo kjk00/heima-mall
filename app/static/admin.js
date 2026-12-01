@@ -28,7 +28,7 @@ const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">$
 const titles = {dashboard:'经营概览',products:'商品管理',orders:'订单管理',users:'用户管理'};
 const labels = {headphones:'降噪耳机',backpack:'双肩包',sneakers:'休闲鞋',candle:'香氛蜡烛',speaker:'蓝牙音箱',mug:'马克杯',skincare:'洁面乳',bottle:'保温水杯',sunglasses:'太阳镜',coffee:'挂耳咖啡',lamp:'桌面台灯',yoga:'瑜伽垫'};
 const freshFilter = () => ({q:'',status:'all',category:'',page:1,page_size:10,store_id:''});
-const state = {user:null,setupRequired:false,canSetup:true,section:'dashboard',filters:{products:freshFilter(),orders:freshFilter(),users:freshFilter()},options:{categories:[],images:[]},products:new Map(),orders:new Map(),users:new Map(),editProduct:null,editorGeneration:0,uploadBusy:false,shippingOrder:null,confirmAction:null,confirmBusy:false};
+const state = {user:null,setupRequired:false,section:'dashboard',filters:{products:freshFilter(),orders:freshFilter(),users:freshFilter()},options:{categories:[],images:[]},products:new Map(),orders:new Map(),users:new Map(),editProduct:null,editorGeneration:0,uploadBusy:false,shippingOrder:null,confirmAction:null,confirmBusy:false};
 let requestSequence = 0;
 let toastTimer;
 const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('heima-mall') : null;
@@ -90,21 +90,16 @@ async function refreshAdminCaptcha() {
   } catch (error) { image.removeAttribute('src'); image.alt = '验证码加载失败，点击重试'; }
 }
 
-function configureAuth(setupRequired, canSetup = true) {
+function configureAuth(setupRequired) {
   state.setupRequired = setupRequired;
-  state.canSetup = canSetup;
-  $('#admin-auth-title').textContent = setupRequired ? '创建终端管理员账号' : '欢迎回来';
-  $('#admin-auth-description').textContent = setupRequired ? '首次使用，设置可管理全部店铺的终端管理员。' : '使用管理员账号，开启今天的经营。';
-  $('#admin-name-field').hidden = !setupRequired;
-  $('#admin-name-field input').required = setupRequired;
+  $('#admin-auth-title').textContent = setupRequired ? '请先配置管理员' : '欢迎回来';
+  $('#admin-auth-description').textContent = setupRequired ? '管理员权限须在服务器终端授予。' : '使用管理员账号，开启今天的经营。';
   $('#admin-captcha-field').hidden = setupRequired;
   $('#admin-captcha-field [name="captcha_code"]').required = !setupRequired;
-  $('#admin-auth-form [name="password"]').autocomplete = setupRequired ? 'new-password' : 'current-password';
-  $('#admin-auth-submit').innerHTML = `${setupRequired ? '创建管理员并进入后台' : '登录管理中心'} ${icon('arrow')}`;
-  $('#admin-auth-note').textContent = setupRequired ? '如手机号已在商城注册，请输入该账号的现有密码。' : '普通商城账号无法进入管理中心。';
-  $('#admin-auth-form').hidden = setupRequired && !canSetup;
-  $('#admin-auth-retry').hidden = true;
-  if (setupRequired && !canSetup) $('#admin-auth-description').textContent = '请先在服务器本机打开后台，完成首次管理员初始化。';
+  $('#admin-auth-note').textContent = setupRequired ? '先在商城注册账号，再由服务器管理员在项目目录运行：python3 manage_admin.py --phone 已注册手机号 --super-admin。授权后点击“重新检查”。' : '普通商城账号无法进入管理中心。';
+  $('#admin-auth-form').hidden = setupRequired;
+  $('#admin-auth-retry').hidden = !setupRequired;
+  $('#admin-auth-retry').textContent = setupRequired ? '重新检查' : '重新连接';
   if (!setupRequired) refreshAdminCaptcha();
 }
 
@@ -395,19 +390,16 @@ document.addEventListener('click',async event => {
 $('#admin-auth-form').addEventListener('submit',async event => {
   event.preventDefault();
   const button = $('#admin-auth-submit');
-  if (button.disabled) return;
+  if (button.disabled || state.setupRequired) return;
   button.disabled = true;
   $('#admin-auth-error').textContent = '';
   const payload = Object.fromEntries(new FormData(event.target));
-  if (!state.setupRequired) delete payload.name;
-  else { delete payload.captcha_id; delete payload.captcha_code; }
   try {
-    const user = await api(state.setupRequired ? '/admin/setup' : '/admin/auth/login',{method:'POST',body:JSON.stringify(payload)});
+    const user = await api('/admin/auth/login',{method:'POST',body:JSON.stringify(payload)});
     event.target.reset();publish('session');await enterAdmin(user);toast('欢迎进入管理中心');
   } catch (error) {
     $('#admin-auth-error').textContent = friendlyError(error);
-    if (error.status === 409 && state.setupRequired) configureAuth(false);
-    else if (!state.setupRequired) refreshAdminCaptcha();
+    refreshAdminCaptcha();
   } finally { button.disabled = false; }
 });
 
@@ -529,12 +521,13 @@ async function initialize() {
   $('#admin-auth-retry').disabled = true;
   try {
     const setup = await api('/admin/setup');
-    configureAuth(setup.setup_required,setup.can_setup);
+    configureAuth(setup.setup_required);
     try { await enterAdmin(await api('/admin/auth/me')); }
     catch (error) { if (![401,403].includes(error.status)) throw error; }
   } catch (error) {
     $('#admin-auth-description').textContent = error.status === 404 ? '后台接口尚未加载，请先重启商城服务。' : friendlyError(error);
     $('#admin-auth-form').hidden = true;$('#admin-auth-retry').hidden = false;
+    $('#admin-auth-retry').textContent = '重新连接';
   } finally { $('#admin-auth-retry').disabled = false; }
 }
 

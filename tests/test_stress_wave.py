@@ -25,7 +25,7 @@ class StressWaveTests(unittest.TestCase):
         self.assertTrue(result['passed'])
 
     def test_checkout_lock_failures_fail_capacity_without_claiming_inventory_corruption(self):
-        with patch('app.logic.checkout', side_effect=sqlite3.OperationalError('database is locked')):
+        with patch('app.commerce.Commerce.checkout', side_effect=sqlite3.OperationalError('database is locked')):
             result = run_scenario(users=12, stock=12, workers=3)
         self.assertEqual(result['checkout_statuses'], {503: 12})
         self.assertEqual(result['unexpected_failures'], 12)
@@ -35,7 +35,7 @@ class StressWaveTests(unittest.TestCase):
         self.assertFalse(result['passed'])
 
     def test_failed_payments_remain_pending_and_do_not_count_as_sales(self):
-        with patch('app.logic.pay', side_effect=sqlite3.OperationalError('database is locked')):
+        with patch('app.commerce.Commerce.pay', side_effect=sqlite3.OperationalError('database is locked')):
             result = run_scenario(users=12, stock=12, workers=3)
         self.assertEqual(result['checkout_statuses'], {201: 12})
         self.assertEqual(result['payment_statuses'], {503: 12})

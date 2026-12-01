@@ -9,6 +9,13 @@ import os
 from pathlib import Path
 import tempfile
 
+# Opt-in search integration tests restore only their original service settings
+# inside a temporary environment; ordinary tests keep the isolation below.
+SEARCH_SERVICE_ENVIRONMENT = {
+    key: os.environ[key] for key in ('ELASTICSEARCH_URL', 'RABBITMQ_URL')
+    if key in os.environ
+}
+
 for _key in ('REDIS_URL', 'ELASTICSEARCH_URL', 'RABBITMQ_URL', 'MONGODB_URL', 'OSS_ENDPOINT', 'PHOTO_SEARCH_API_KEY'):
     os.environ[_key] = ''
 

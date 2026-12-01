@@ -126,6 +126,10 @@ class BlackBox:
         self.check('SEC-SQLI-SEARCH', '安全', '错误推测', '搜索SQL注入不报错且不泄露全表', status == 200, status)
         status, _, _ = guest.get('/static/../app/config.py')
         self.check('SEC-PATH-TRAVERSAL', '安全', '错误推测', '静态目录路径穿越被拒绝', status in (400, 403, 404), status)
+        for extension in ('html', 'js'):
+            self.expect(f'SEC-NO-STRESS-{extension.upper()}', '安全', '错误推测',
+                        '生产静态路径不再提供浏览器压测工具',
+                        guest.get('/static/frontend_stability_5000.' + extension), 404)
 
     def auth(self, guest):
         status, payload, _ = guest.get('/api/auth/captcha')
@@ -221,17 +225,30 @@ class BlackBox:
     def admin(self, guest):
         admin = Client(self.base)
         status, payload, _ = admin.get('/api/admin/setup')
-        self.check('ADMIN-SETUP-STATUS', '后台', '等价类-有效', '初始化状态可查询', status == 200, status)
-        captcha = admin.get('/api/auth/captcha')[1]
-        code = captcha_code(self.db_path, captcha['captcha_id'])
-        self.expect('ADMIN-SETUP-OK', '后台', '等价类-有效', '本机首次创建终端管理员',
-                    admin.post('/api/admin/setup', {'name': '黑盒管理员', 'phone': '13900000009', 'password': 'blackbox-pass-1',
-                                                    'captcha_id': captcha['captcha_id'], 'captcha_code': code}), 201)
-        captcha = admin.get('/api/auth/captcha')[1]
-        code = captcha_code(self.db_path, captcha['captcha_id'])
-        self.expect('ADMIN-SETUP-DUP', '后台', '错误推测', '二次初始化被拒',
-                    admin.post('/api/admin/setup', {'name': 'x', 'phone': '13900000008', 'password': 'blackbox-pass-1',
-                                                    'captcha_id': captcha['captcha_id'], 'captcha_code': code}), 409)
+        self.check('ADMIN-SETUP-STATUS', '后台', '等价类-有效', '未初始化时也不提供HTTP授权',
+                   status == 200 and payload == {'setup_required': True, 'can_setup': False}, payload)
+        credentials = {'name': '黑盒管理员', 'phone': '13900000009', 'password': 'blackbox-pass-1'}
+        for case_id, headers in (('ADMIN-SETUP-DISABLED', {}),
+                                 ('ADMIN-SETUP-PROXY', {'X-Forwarded-For': '198.51.100.23'}),
+                                 ('ADMIN-SETUP-FORGED', {'X-Forwarded-For': '127.0.0.1', 'Forwarded': 'for=127.0.0.1'})):
+            status, _, _ = admin.post('/api/admin/setup', credentials, headers=headers)
+            self.check(case_id, '后台', '错误推测', '回环代理及伪造转发头均不能初始化管理员', status in (404, 405), status)
+        self.expect('ADMIN-REGISTER-CUSTOMER', '后台', '等价类-有效', '授权前先注册普通账号',
+                    self.register(admin, credentials['phone'], credentials['password'], credentials['name']),
+                    201, lambda p: p['role'] == 'customer')
+        self.expect('ADMIN-REGISTER-NO-PRIVILEGES', '后台', '错误推测', '注册账号没有管理员权限',
+                    admin.get('/api/auth/me'), 200,
+                    lambda p: p['role'] == 'customer' and not p['is_super_admin'])
+        environment = dict(os.environ, DATABASE_BACKEND='sqlite', DATABASE_PATH=str(self.db_path),
+                           REDIS_URL='', ELASTICSEARCH_URL='', RABBITMQ_URL='', MYSQL_INITIALIZE_SCHEMA='0')
+        provision = subprocess.run(
+            [sys.executable, str(ROOT / 'manage_admin.py'), '--database', str(self.db_path),
+             '--phone', credentials['phone'], '--super-admin'],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+        self.check('ADMIN-CLI-PROVISION', '后台', '等价类-有效', '服务器CLI授予终端管理员权限',
+                   provision.returncode == 0, f'exit={provision.returncode}')
+        self.expect('ADMIN-CLI-REVOKE', '后台', '错误推测', 'CLI授权撤销升级前的顾客会话',
+                    admin.get('/api/admin/auth/me'), 401)
         self.expect('ADMIN-LOGIN', '后台', '等价类-有效', '管理员登录', self.login(admin, '13900000009', admin=True), 200)
         self.expect('ADMIN-DASHBOARD', '后台', '等价类-有效', '经营概览返回', admin.get('/api/admin/dashboard'), 200)
         self.expect('ADMIN-PRODUCTS', '后台', '等价类-有效', '管理商品列表', admin.get('/api/admin/products'), 200)

@@ -91,6 +91,7 @@ class Order(Base):
     id: Mapped[str] = mapped_column(Text, primary_key=True, nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey('users.id'), primary_key=False, nullable=False)
     status: Mapped[str] = mapped_column(Text, primary_key=False, nullable=False, server_default=FetchedValue())
+    refund_status: Mapped[str] = mapped_column(Text, primary_key=False, nullable=False, server_default=FetchedValue())
     subtotal: Mapped[int] = mapped_column(BigInteger, primary_key=False, nullable=False)
     shipping_fee: Mapped[int] = mapped_column(BigInteger, primary_key=False, nullable=False)
     total: Mapped[int] = mapped_column(BigInteger, primary_key=False, nullable=False)

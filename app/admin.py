@@ -2,9 +2,7 @@
 import base64
 import binascii
 import hashlib
-import ipaddress
 import json
-import sqlite3
 import os
 import tempfile
 import asyncio
@@ -17,7 +15,6 @@ from app.async_contract import transaction
 from app.errors import MallError
 from app.image_validation import image_extension
 from app.schemas import number, text
-from app.security import create_session, hash_password_async, verify_password_async
 
 ASSETS = Path(__file__).resolve().parent / 'static' / 'images'
 PRODUCT_COLUMNS = ('name', 'subtitle', 'category', 'price', 'original_price', 'stock',
@@ -62,45 +59,9 @@ async def current_admin(request, connection):
     return require_admin((await logic.current_user(request, connection)))
 
 
-def local_request(request):
-    try:
-        address = ipaddress.ip_address(request.client.host)
-        return address.is_loopback or bool(getattr(address, 'ipv4_mapped', None) and address.ipv4_mapped.is_loopback)
-    except (ValueError, AttributeError):
-        return False
-
-
 async def admin_setup_status(request, connection):
     exists = (await connection.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1")).fetchone()
-    return {'setup_required': not bool(exists), 'can_setup': local_request(request)}
-
-
-async def admin_setup(payload, response, request, connection):
-    if not local_request(request):
-        raise MallError(403, '请在服务器本机初始化管理员')
-    if (await connection.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1")).fetchone():
-        raise MallError(409, '管理员已初始化，请直接登录')
-    existing = (await connection.execute('SELECT * FROM users WHERE phone=?', (payload.phone,))).fetchone()
-    if existing and not (await verify_password_async(payload.password, existing['password_hash'])):
-        raise MallError(401, '该手机号已注册，请输入该账号的现有密码')
-    password = None if existing else (await hash_password_async(payload.password))
-    try:
-        async with transaction(connection):
-            if (await connection.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1")).fetchone():
-                raise MallError(409, '管理员已初始化，请直接登录')
-            if existing:
-                user_id = existing['id']
-                (await connection.execute("UPDATE users SET role='admin',is_super_admin=1,store_id=NULL,is_active=1,name=? WHERE id=?", (payload.name, user_id)))
-            else:
-                result = (await connection.execute("INSERT INTO users(phone,name,password_hash,role,is_super_admin) VALUES (?,?,?,'admin',1)",
-                                            (payload.phone, payload.name, password)))
-                user_id = result.lastrowid
-            (await connection.execute('DELETE FROM sessions WHERE user_id=?', (user_id,)))
-            token = (await create_session(connection, user_id))
-    except sqlite3.IntegrityError:
-        raise MallError(409, '该账号刚刚发生变更，请重新提交')
-    logic.session_cookie(response, token)
-    return {'id': user_id, 'name': payload.name, 'phone': payload.phone, 'role': 'admin', 'is_active': 1, 'is_super_admin': 1, 'store_id': None}
+    return {'setup_required': not bool(exists), 'can_setup': False}
 
 
 async def admin_login(payload, response, request, connection):
@@ -121,9 +82,9 @@ async def admin_dashboard(user, connection):
     china_time = timezone(timedelta(hours=8))
     today = datetime.now(china_time).date()
     summary = dict((await connection.execute("""SELECT COUNT(*) AS orders,
-        COALESCE(SUM(CASE WHEN status='paid' AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id=orders.id AND r.status='approved') THEN total ELSE 0 END),0) AS revenue,
+        COALESCE(SUM(CASE WHEN status='paid' AND refund_status!='approved' THEN total ELSE 0 END),0) AS revenue,
         SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_orders,
-        SUM(CASE WHEN status='paid' AND fulfillment_status='unfulfilled' AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id=orders.id AND r.status IN ('pending','approved')) THEN 1 ELSE 0 END) AS awaiting_shipment,
+        SUM(CASE WHEN status='paid' AND fulfillment_status='unfulfilled' AND refund_status NOT IN ('pending','approved') THEN 1 ELSE 0 END) AS awaiting_shipment,
         SUM(CASE WHEN date(created_at,'+8 hours')=? THEN 1 ELSE 0 END) AS today_orders FROM orders WHERE """ + orders_where, (str(today), *order_args))).fetchone())
     summary = {key: value or 0 for key, value in summary.items()}
     summary.update(dict((await connection.execute("""SELECT COUNT(*) AS products,
@@ -134,7 +95,7 @@ async def admin_dashboard(user, connection):
     first_day = today - timedelta(days=6)
     start = datetime.combine(first_day, datetime.min.time(), tzinfo=china_time).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     rows = (await connection.execute("""SELECT date(created_at,'+8 hours') AS day,COUNT(*) AS orders,
-        COALESCE(SUM(CASE WHEN status='paid' AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id=orders.id AND r.status='approved') THEN total ELSE 0 END),0) AS revenue
+        COALESCE(SUM(CASE WHEN status='paid' AND refund_status!='approved' THEN total ELSE 0 END),0) AS revenue
         FROM orders WHERE created_at>=? AND """ + orders_where + ' GROUP BY day', (start, *order_args))).fetchall()
     by_day = {row['day']: dict(row) for row in rows}
     trend = []
@@ -188,7 +149,7 @@ def search_pattern(value):
 
 
 async def admin_products(user, connection, q='', status='all', category='', page=1, page_size=10,store_id=None):
-    from app.shops import product_data
+    from app.shops import product_data_many
     store_id = store_scope(user, store_id)
     clauses, parameters = [], []
     if store_id is not None:clauses.append('store_id=?');parameters.append(store_id)
@@ -204,7 +165,7 @@ async def admin_products(user, connection, q='', status='all', category='', page
     total = (await connection.execute('SELECT COUNT(*) FROM products' + where, parameters)).fetchone()[0]
     rows = (await connection.execute('SELECT * FROM products' + where + ' ORDER BY id DESC LIMIT ? OFFSET ?',
                               parameters + [page_size, (page - 1) * page_size])).fetchall()
-    return {'items': [(await product_data(row,connection)) for row in rows], 'total': total, 'page': page, 'page_size': page_size}
+    return {'items': await product_data_many(rows,connection), 'total': total, 'page': page, 'page_size': page_size}
 
 
 async def admin_product(product_id, user, connection):
@@ -307,10 +268,10 @@ def admin_upload_image(payload, user, request):
 async def admin_order(order_id, user, connection):
     require_admin(user)
     where, args = scope_clause(user)
-    row = (await connection.execute('SELECT user_id FROM orders WHERE id=? AND ' + where, (order_id, *args))).fetchone()
+    row = (await connection.execute('SELECT * FROM orders WHERE id=? AND ' + where, (order_id, *args))).fetchone()
     if not row:
         raise MallError(404, '订单不存在')
-    result = (await logic.order_data(connection, order_id, row['user_id']))
+    result = (await logic.order_data_many(connection, [row]))[0]
     customer = (await connection.execute('SELECT id,name,phone FROM users WHERE id=?', (row['user_id'],))).fetchone()
     result['customer'] = dict(customer)
     return result
@@ -335,9 +296,17 @@ async def admin_orders(user, connection, q='', status='all', page=1, page_size=1
         parameters.append(status)
     where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
     total = (await connection.execute('SELECT COUNT(*) FROM orders' + where, parameters)).fetchone()[0]
-    ids = (await connection.execute('SELECT id FROM orders' + where + ' ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?',
+    rows = (await connection.execute('SELECT * FROM orders' + where + ' ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?',
                              parameters + [page_size, (page - 1) * page_size])).fetchall()
-    return {'items': [(await admin_order(row['id'], user, connection)) for row in ids], 'total': total, 'page': page, 'page_size': page_size}
+    items = await logic.order_data_many(connection, rows)
+    if items:
+        customer_ids = tuple(dict.fromkeys(item['user_id'] for item in items))
+        placeholders = ','.join('?' for _ in customer_ids)
+        customers = {row['id']:dict(row) for row in (await connection.execute(
+            f'SELECT id,name,phone FROM users WHERE id IN ({placeholders})',customer_ids)).fetchall()}
+        for item in items:
+            item['customer'] = customers[item['user_id']]
+    return {'items': items, 'total': total, 'page': page, 'page_size': page_size}
 
 
 async def admin_ship_order(order_id, payload, user, connection):
@@ -360,9 +329,10 @@ async def admin_ship_order(order_id, payload, user, connection):
 
 
 async def admin_cancel_order(order_id, user, connection):
+    from app.commerce import Commerce
     require_admin(user)
     order = (await admin_order(order_id, user, connection))
-    (await logic.cancel(order_id, {'id': order['user_id']}, connection))
+    await Commerce().cancel(order_id, {'id': order['user_id']}, connection, allow_inactive_buyer=True)
     return (await admin_order(order_id, user, connection))
 
 
@@ -383,7 +353,7 @@ async def admin_users(user, connection, q='', status='all', page=1, page_size=10
     total = (await connection.execute('SELECT COUNT(*) FROM users u' + where, parameters)).fetchone()[0]
     rows = (await connection.execute("""SELECT u.id,u.name,u.phone,u.role,u.is_active,u.created_at,u.is_super_admin,u.store_id,
         (SELECT COUNT(*) FROM orders o WHERE o.user_id=u.id AND """ + where_orders + """) AS order_count,
-        (SELECT COALESCE(SUM(o.total),0) FROM orders o WHERE o.user_id=u.id AND o.status='paid' AND """ + where_orders + """ AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id=o.id AND r.status='approved')) AS spent
+        (SELECT COALESCE(SUM(o.total),0) FROM orders o WHERE o.user_id=u.id AND o.status='paid' AND """ + where_orders + """ AND o.refund_status!='approved') AS spent
         FROM users u""" + where + ' ORDER BY u.id DESC LIMIT ? OFFSET ?', [*order_args, *order_args, *parameters, page_size, (page - 1) * page_size])).fetchall()
     return {'items': [dict(row) for row in rows], 'total': total, 'page': page, 'page_size': page_size}
 

@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
     `id` VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     `user_id` BIGINT NOT NULL,
     `status` VARCHAR(16) NOT NULL DEFAULT 'pending',
+    `refund_status` VARCHAR(16) NOT NULL DEFAULT 'none',
     `subtotal` BIGINT NOT NULL,
     `shipping_fee` BIGINT NOT NULL,
     `total` BIGINT NOT NULL,
@@ -187,6 +188,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
     FOREIGN KEY (`coupon_id`) REFERENCES `coupons` (`id`),
     FOREIGN KEY (`user_id`) REFERENCES `users` (`id`),
     CHECK (status IN ('pending','paid','cancelled')),
+    CHECK (refund_status IN ('none','pending','approved','rejected')),
     CHECK (fulfillment_status IN ('unfulfilled','shipped','completed'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 

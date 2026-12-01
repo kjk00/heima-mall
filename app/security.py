@@ -14,9 +14,16 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, encoded: str) -> bool:
-    _, rounds, salt, expected = encoded.split('$')
-    actual = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), int(rounds)).hex()
-    return hmac.compare_digest(actual, expected)
+    try:
+        algorithm, rounds, salt, expected = encoded.split('$')
+        rounds = int(rounds)
+        if (algorithm != 'pbkdf2_sha256' or not salt or len(expected) != 64
+                or not 1 <= rounds <= 10_000_000):
+            return False
+        actual = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), rounds).hex()
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return False
 
 
 def token_hash(token: str) -> str:

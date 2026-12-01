@@ -2,6 +2,8 @@
 
 一个可以本地运行的 Python 异步电商项目，包含多店铺商城、店铺管理、个人中心、优惠券、售后退款、订单跟踪及公共商品评论。默认使用 **FastAPI + SQLAlchemy 2 AsyncSession + aiomysql + redis.asyncio**，接入本地 MySQL；前端保留 HTML / CSS / 原生 JavaScript。SQLite 用于独立测试，标准库 WSGI 后端用于兼容原有本地开发流程。
 
+2026-12-01 审查的 18 项修复、回归结果与升级配置见 [修复记录](docs/PROJECT_REVIEW_FIXES_2026-12-01.md)。
+
 ## 立即运行
 
 需要 **Python 3.12 或更高版本、MySQL 8.0.16 或更高版本**。先启动本地 MySQL，并在项目根目录配置连接：
@@ -59,10 +61,12 @@ python3 scripts/migrate_sqlite_to_mysql.py --source data/mall.db
 
 如果商城服务已经在运行，更新代码后需要先在启动服务的终端按 `Ctrl+C`，再运行 `./start.command`。后台、商城和所有接口使用同一个端口。
 
-1. 打开 <http://127.0.0.1:8000/admin>。
-2. 首次使用时，页面会显示“创建终端管理员账号”，填写昵称、手机号和密码。
-3. 如手机号已在商城注册，需要填写该账号的现有密码，验证通过后该账号成为管理员。
-4. 初始化完成后使用管理员账号登录，登录需要填写图形验证码。普通商城账号没有管理权限；首次初始化只允许从服务器本机访问，且只能执行一次。
+1. 先在商城注册一个普通账号，记下该账号的手机号。
+2. 由服务器管理员在项目目录、使用商城相同的环境和数据库配置，运行 `python3 manage_admin.py --phone 13800138000 --super-admin`，将示例手机号替换为已注册账号的手机号。
+3. 打开 <http://127.0.0.1:8000/admin>；如果页面仍提示配置管理员，点击“重新检查”。
+4. 使用该账号原有密码和图形验证码登录。命令行授权会撤销该账号的已有会话，需要重新登录。
+
+管理员权限只通过服务器终端授予，浏览器不提供创建或提升管理员的入口。`GET /api/admin/setup` 仅返回配置状态，`can_setup` 始终为 `false`；原 `POST /api/admin/setup` 已移除，包括从本机或反向代理发起的请求。
 
 管理员分为两类：**终端管理员**可查看和管理全部店铺；**店铺管理员**只查看和管理绑定店铺的商品、订单、客服、优惠券、退款、评论及该店顾客的消费统计。新增店铺和启用、停用商城账号仅允许终端管理员操作。主页的管理后台入口默认隐藏，登录后确认具备管理权限才显示，退出或会话失效后隐藏。
 
@@ -140,7 +144,7 @@ python3 manage_admin.py --generate-store-admins
 
 ## 异步架构
 
-所有 API 端点与数据库业务函数使用 `async def`。数据库请求使用 SQLAlchemy 异步连接池和 `AsyncSession`；购物车、下单、支付、取消及收货使用类型化 ORM 模型，其他业务模块通过同一异步会话执行参数化 SQL。密码哈希和图片文件操作放在线程中执行，避免阻塞事件循环。这里选用SQLAlchemy异步ORM，不需要同时引入SQLModel、Tortoise或Django。
+所有 API 端点与数据库业务函数使用 `async def`。FastAPI 的数据库请求使用 SQLAlchemy 异步连接池和 `AsyncSession`；两个 HTTP 后端的购物车、下单、支付、取消及收货统一调用 `Commerce`，通过同一异步连接契约执行参数化 SQL 与显式行锁。标准库后端使用同步驱动适配该契约，避免维护另一份订单规则。密码哈希和图片文件操作放在线程中执行，避免阻塞事件循环。
 
 已有虚拟环境时，安装依赖并启动：
 
@@ -153,16 +157,18 @@ python run.py --backend fastapi
 开发时也可以执行：
 
 ```bash
-python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+python -m uvicorn app.main:create_app --factory --reload --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-headers
 ```
 
 `python run.py` 和 `--backend auto` 都选择异步 FastAPI；依赖缺失会明确报错。旧后端必须显式选择 `--backend stdlib`，它在独立WSGI线程中运行同步数据库兼容适配器，不属于ASGI异步性能路径。
 
+启动依赖检查集中在 `app/dependencies.py`：仅检查所选 HTTP/数据库后端和已配置功能。SQLite 异步服务需要 `aiosqlite`，MySQL 异步服务需要 `PyMySQL[rsa]` 和 `aiomysql`；Redis、Elasticsearch、RabbitMQ、MongoDB、MinIO 在对应功能未配置时不阻止启动。`requirements.txt` 提供全部运行依赖；包安装也可按 `pyproject.toml` 的 `sqlite`、`cache`、`search`、`mongodb`、`storage` 扩展选装。`app.main` 导入仅声明工厂和延迟 ASGI 兼容入口，不读取 `.env`、创建连接池或图片搜索执行器；`run.py` 使用工厂启动。
+
 默认每进程最多32条数据库连接、不启用溢出连接；API最多128个请求进入处理，排队超过3秒返回503和 `Retry-After: 1`。数据库操作与整个业务事务默认最多10秒，超时返回503，取消请求或失败的事务回滚。ASGI入口限制正文大小（普通请求16KB、图片上传JSON 3MB）、最多20个查询字段，并在框架自动转换类型前校验原始JSON。数据库错误不会向客户端暴露SQL或连接密码。
 
-先用单进程初始化数据库，再在 `.env` 设置 `MYSQL_INITIALIZE_SCHEMA=0` 后运行 `python run.py --workers 4`。连接池、准入和登录限流均按进程独立，4个进程配置 `DB_POOL_SIZE=32` 最多占用128条数据库连接；需按本机MySQL连接上限调整。
+当前仅支持单工作进程 `--workers 1`，启动脚本对其他值统一报错。密码登录、图形验证码、短信/微信 challenge、图片处理并发和 API 准入仍依赖进程内状态，即使未启用短信/微信也不能通过增加 worker 扩容；图片分钟配额使用 Redis 不会消除此限制。生产环境完成数据库初始化后可设置 `MYSQL_INITIALIZE_SCHEMA=0`，连接池上限仍需按 MySQL 容量调整。
 
-登录窗口 Phase 1 MVP 增加手机号验证码、微信网站扫码登录、JWT 双令牌及 users/credentials/sessions 三表身份与会话管理，旧密码登录继续兼容。详见 [登录 MVP 配置与验收](docs/LOGIN_MVP.md)。启用短信或微信新登录后，验证码与 OAuth challenge 使用单进程状态，必须使用 --workers 1；此限制优先于上面的通用多 worker 示例，启动脚本也会检查。外部短信/微信未配置时相应入口明确禁用，不会模拟发送成功。
+登录窗口 Phase 1 MVP 增加手机号验证码、微信网站扫码登录、JWT 双令牌及 users/credentials/sessions 三表身份与会话管理，旧密码登录继续兼容。详见 [登录 MVP 配置与验收](docs/LOGIN_MVP.md)。外部短信/微信未配置时相应入口明确禁用，不会模拟发送成功。
 
 短信登录只复用已有可信手机凭证；未绑定短信身份的旧密码账号返回 409 并引导密码登录或客服核实，不按手机号自动合并账号、资料和资产。历史版本若已发生自动合并，需另行核实相关账号，本补丁不会追溯重分配真实数据。
 
@@ -228,7 +234,7 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 | POST | `/api/orders/{order_id}/pay` | 演示支付 |
 | POST | `/api/orders/{order_id}/cancel` | 取消未支付订单 |
 | POST | `/api/orders/{order_id}/receive` | 确认收货 |
-| GET / POST | `/api/admin/setup` | 初始化状态 / 首次创建管理员 |
+| GET | `/api/admin/setup` | 只读管理员配置状态（权限须通过服务器终端授予） |
 | POST | `/api/admin/auth/login` | 管理员登录 |
 | GET | `/api/admin/auth/me` | 当前管理员 |
 | GET | `/api/admin/dashboard` | 经营概览 |
@@ -297,23 +303,36 @@ heima-mall/
 
 ## 验证
 
-无需安装任何依赖即可运行核心接口测试：
+安装开发依赖后运行核心接口测试：
 
 ```bash
+python3 -m pip install -r requirements-dev.txt
 python3 -m unittest discover -v
 ```
 
 测试会使用临时数据库，通过真实 WSGI 请求入口调用接口，不监听网络端口、不修改商城数据库。覆盖注册登录、会话过期、参数校验、购物车、运费、订单快照、支付、取消、跨账号访问、并发抢最后一件商品以及重复提交，并覆盖登录验证码的缺失、错误、一次性使用、过期与获取限流。
 
-后台测试还覆盖首次初始化与权限隔离、商品更新同步到商城和购物车、下架拦截、图片上传、发货和确认收货、账号停用与会话撤销、并发库存与管理员编辑冲突，以及旧数据库兼容升级。
+后台测试还覆盖 HTTP 管理员初始化入口关闭、命令行授权与旧会话撤销、管理员权限隔离、商品更新同步到商城和购物车、下架拦截、图片上传、发货和确认收货、账号停用与会话撤销、并发库存与管理员编辑冲突，以及旧数据库兼容升级。
 
 店铺测试覆盖店铺管理权限和版本冲突、商品归属、单店结算与运费、暂停营业拦截、订单快照、各店客服隔离、旧会话迁移、店铺名称搜索与推荐数据隔离。
 
 页面测试覆盖商品和店铺链接的直接访问、刷新及详情数据关联。有 Node.js 时，还会执行真实前端脚本的模拟 DOM 测试，检查商品点击、进店筛选、搜索、浏览器返回、异步响应顺序及加载失败提示；未安装 Node.js 时会明确跳过这一项。
 
+全部 JavaScript 用例使用统一入口，注册表会检查遗漏或已删除的脚本：
+
+```bash
+python scripts/test_javascript.py --list
+python scripts/test_javascript.py
+python scripts/test_javascript.py --browser
+```
+
+默认执行 7 个纯 Node/VM 测试文件，包括名称含 `browser` 的两个登录脚本；它们使用模拟 DOM，不需要浏览器或 Playwright。`--browser` 另外执行 `test_photo_crop_browser.js`，通过 Python 驱动准备临时数据库、图片及本机 HTTP 服务，再用真实 Chrome/Chromium 的 CDP 检查桌面和移动视口。完整模式需要 Node.js 22+、`requirements-dev.txt` 及 Chrome/Chromium；缺少依赖会直接失败。可用 `CHROME_BIN` 指定浏览器路径。需要独立安装 Chromium 时执行 `python -m pip install -r requirements-browser.txt` 和 `python -m playwright install --with-deps chromium`，再把 `CHROME_BIN` 设置为 `python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()'` 的输出。Playwright 仅负责安装浏览器，现有用例直接使用 CDP。
+
+GitHub Actions 的 `.github/workflows/tests.yml` 分别执行完整 Python 回归和上述 `--browser` 入口，自动安装 Node、Python 依赖及 Chromium。浏览器只在隔离 CI 中设置 `CHROME_NO_SANDBOX=1`；本机默认保留 Chrome 沙箱。测试失败会使对应 CI 任务失败，真实浏览器用例不会在 CI 静默跳过。
+
 扩展功能测试还覆盖默认地址与权限、密码修改后的会话撤销、优惠券领取并发与整数分抵扣、退款幂等和库存/收入变化、物流阶段约束、浏览历史隔离、购买评价验证、公共评论管理，以及客服消息分页与已读竞态。
 
-无需第三方依赖的异步控制测试会验证事件循环、热key回源合并、锁释放、取消回滚、流式正文上限和原始数值类型。安装 `requirements-dev.txt` 后，同一命令还会运行真实FastAPI/AsyncSession测试（独立SQLite），覆盖最后一件库存竞争、前后台支付/取消竞争、事务超时/取消回滚、幂等指纹、地址优惠券及异步路由。未安装时会明确显示跳过原因。
+异步控制测试会验证事件循环、热key回源合并、锁释放、取消回滚、流式正文上限和原始数值类型。同一命令还会运行真实FastAPI/AsyncSession测试（独立SQLite），覆盖最后一件库存竞争、前后台支付/取消竞争、事务超时/取消回滚、幂等指纹、地址优惠券及异步路由。完整回归需要 `requirements-dev.txt`；部分可选集成测试另有启用条件。
 
 ```bash
 python -m pip install -r requirements-dev.txt
@@ -332,6 +351,8 @@ SEARCH_INTEGRATION_TESTS=1 .venv/bin/python -m unittest tests.test_search_integr
 ```
 
 ES 搜索集成测试需要本机 Elasticsearch 与 RabbitMQ 在线，使用独立临时 SQLite 与按路径哈希隔离的索引/队列，结束后清理自己的别名与队列，不触碰商城数据；覆盖增量增改删同步到 ES、对账修复漂移、别名切换重建，以及两个后端经真实 HTTP 入口搜索命中 ES 文档。搜索路由与 outbox 同步链路的单元测试（`tests/test_search.py`）全部使用可控 stub，无需真实 ES/RabbitMQ，包含在上面的 `unittest discover` 中。
+
+仅显式设置 `SEARCH_INTEGRATION_TESTS=1` 时加载搜索集成配置：已导出的 `ELASTICSEARCH_URL` / `RABBITMQ_URL` 优先，其次读取项目 `.env`，未配置时使用本机默认地址；显式空值会报配置错误。配置只在该集成测试中启用，普通回归仍隔离外部服务。
 
 企业级补充验收及万人到达压测：
 
@@ -425,7 +446,7 @@ macOS 使用 Homebrew 时，还需运行 `brew install cairo` 安装 Cairo 原�
 
 裁剪原图和预览使用浏览器本地 `blob:` URL，页面 CSP 的 `img-src` 需包含 `blob:`（两个后端入口均已配置）。若有效图片选中后提示无法读取，并且控制台出现 CSP 图片拦截，检查实际页面响应头及反向代理附加的策略。更新后端响应头后，未启用热重载的进程需重启，再刷新页面。真实页面浏览器回归：`PHOTO_BROWSER_TESTS=1 .venv/bin/python -m pytest tests/test_photo_crop_browser.py -q`，需 Chrome 和支持内置 WebSocket 的 Node.js；测试使用临时数据库和图片，不调用外部识别 API。
 
-若本地特征索引未配置，仍可用文字搜索；如显式配置旧版兼容用的 `PHOTO_SEARCH_API_KEY`，系统会优先使用本地特征搜索，否则可将处理后的图片发给所配置的关键词识别服务。上传照片在浏览器裁剪后压缩至最长边 1280 像素、最多 2 MB，并将透明背景铺为白色 JPEG，后端再次验证并移除 EXIF 等元数据。两种模式均使用每客户端每分钟 5 次、全局每分钟 30 次、同时最多 2 次请求的限流；配置 `REDIS_URL` 后分钟配额在多进程间共享。若应用位于反向代理后，可设置 `PHOTO_SEARCH_TRUSTED_PROXY`。
+若本地特征索引未配置，仍可用文字搜索；如显式配置旧版兼容用的 `PHOTO_SEARCH_API_KEY`，系统会优先使用本地特征搜索，否则可将处理后的图片发给所配置的关键词识别服务。上传照片在浏览器裁剪后压缩至最长边 1280 像素、最多 2 MB，并将透明背景铺为白色 JPEG，后端再次验证并移除 EXIF 等元数据。两种模式均使用每客户端每分钟 5 次、全局每分钟 30 次、同时最多 2 次请求的限流；配置 `REDIS_URL` 后分钟配额在多进程间共享。若应用位于反向代理后，使用下文的通用 `TRUSTED_PROXY_NETWORKS` 配置，与认证限流共用客户端地址解析。
 
 接口：`GET /api/search/photo/status` 返回 `{enabled, mode}`；`POST /api/search/photo` 接收 `{filename, data_base64, category?, store_id?}`，返回 `{mode, keywords, items, total, has_more}`，最多展示 12 件商品。`mode` 为 `visual` 时 `keywords` 为空，`total` 是实际返回数，`has_more` 表示当前候选中还有符合业务过滤的商品。写请求沿用 `X-Requested-With: HeimaMall` 与同源校验。回归测试：`.venv/bin/python -m pytest tests/test_photo_search.py tests/test_photo_search_blackbox.py tests/test_photo_search_whitebox.py tests/test_visual_search.py -q`；测试不下载模型、不调用外部 API。
 
@@ -498,7 +519,8 @@ scripts/docker_services.sh rollback  # 打印回退到原生运行的重装+恢�
 - `MONGODB_URL` / `MONGODB_DATABASE`：商品参数读优化存储（如 `mongodb://127.0.0.1:27017`）；留空或不可达时回退 MySQL `params_json`。库名默认按数据库路径哈希隔离。
 - `OSS_ENDPOINT` / `OSS_ACCESS_KEY` / `OSS_SECRET_KEY` / `OSS_BUCKET` / `OSS_SECURE`：MinIO 对象存储（如 `127.0.0.1:9000`、`minioadmin`、`minioadmin`、`heima-mall`）；留空或不可达时图片回退本地 `uploads/`。
 - `uploads/`：SQLite 模式下位于数据库目录中，默认 MySQL 模式使用 `data/uploads/`；作为 MinIO 的本地回退与备份，请一并保存。
-- `COOKIE_SECURE=1`：通过 HTTPS 提供服务时启用 Secure Cookie；本地 HTTP 开发保持默认值。
+- `COOKIE_SECURE`：`.env.example` 明确设为 `0`，用于本地 HTTP；通过 HTTPS 提供服务（包括反向代理终止 TLS）时改为 `1`，为认证 Cookie 的设置和清除启用 Secure 属性。
+- `TRUSTED_PROXY_NETWORKS`：逗号分隔的实际反向代理 IP/CIDR，例如 `127.0.0.1/32,::1/128`；默认空值不信任代理头。仅当连接对端在可信网段内，登录、图形验证码、短信、微信及图片搜索限流才使用 `X-Forwarded-For`，从右向左跳过可信代理，采用首个不可信客户端 IP；支持 IPv4/IPv6，并统一 IPv4-mapped IPv6 写法。无效配置、无效或缺失的地址链、重复头或超长链均回退到连接对端；全为可信地址时也回退。旧 `PHOTO_SEARCH_TRUSTED_PROXY` 仅在通用变量完全未声明时兼容使用，显式空值不会回退。可信连接对端的唯一 `X-Forwarded-Proto: http` 或 `https` 也用于同源校验；多值、重复或非法协议头回退连接协议，`Host` 仍须精确匹配且不采用 `X-Forwarded-Host`。入口代理须覆盖客户端自带的 `X-Forwarded-For`、`X-Forwarded-Proto`，后续可信代理可追加真实地址链，且应用端口不应绕过代理对外暴露；不要把任意客户端网段设为可信代理。`run.py` 已关闭 Uvicorn 自动改写客户端地址，自行使用 Uvicorn 启动时同样传入 `--no-proxy-headers`，统一由应用校验代理链。
 - 演示商品可以在 `app/seed.py` 中调整；种子数据不会覆盖已有数据库内的商品。需要重建演示数据时，应先停止服务、备份数据库，再移走 `data/mall.db` 及同名 WAL / SHM 文件后重启。
 
 这是学习和开发起点，支付只更新演示订单状态，不会发生真实扣款，物流信息由管理员手动填写。标准库服务器用于本地开发；正式上线应使用 FastAPI 与生产 ASGI 服务，并根据业务接入真实支付、退款和待支付订单超时释放库存。登录限流目前保存在单个服务进程内。

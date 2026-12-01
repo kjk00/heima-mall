@@ -41,7 +41,7 @@ class _Sanitizer(HTMLParser):
         if self.suppress or tag not in ALLOWED_TAGS:
             return
         attributes = ''.join(f' {name}="{escape(value, quote=True)}"' for name, value in _safe_attributes(tag, attrs))
-        self.parts.append(f'<{tag}{attributes}>' if tag not in VOID_TAGS else f'<{tag}{attributes}>')
+        self.parts.append(f'<{tag}{attributes}>')
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)

@@ -277,9 +277,9 @@ class AsyncORMTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code,201,response.text)
         order_id=response.json()['id']
         manager=await self.enterAsyncContext(self.httpx.AsyncClient(transport=self.httpx.ASGITransport(app=self.app),base_url='http://testserver',headers={'X-Requested-With':'HeimaMall'}))
-        self.assertEqual((await manager.post('/api/auth/register',json={'name':'测试管理员','phone':'13900000002','password':'async-test-only'})).status_code,201)
-        async with self.app.state.database.connection() as connection:
-            await connection.execute("UPDATE users SET role='admin',is_super_admin=1 WHERE phone='13900000002'")
+        from tests.client import provision_async_admin
+        await provision_async_admin(manager, self.app.state.database.path,
+            {'name':'测试管理员','phone':'13900000002','password':'async-test-only'})
         async with self.app.state.database.connection() as connection:
             base_sales=(await connection.execute('SELECT sales FROM products WHERE id=1')).fetchone()[0]
         results=await asyncio.gather(self.client.post(f'/api/orders/{order_id}/pay'),manager.post(f'/api/admin/orders/{order_id}/cancel'))
@@ -357,9 +357,9 @@ class AsyncORMTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await c.post(f'/api/orders/{oid2}/pay')).status_code,200)
         self.assertEqual((await c.post(f'/api/orders/{oid2}/receive')).status_code,409)
         manager=await self.enterAsyncContext(self.httpx.AsyncClient(transport=self.httpx.ASGITransport(app=self.app),base_url='http://testserver',headers={'X-Requested-With':'HeimaMall'}))
-        await manager.post('/api/auth/register',json={'name':'管理员','phone':'13900000002','password':'async-test-only'})
-        async with self.app.state.database.connection() as conn:
-            await conn.execute("UPDATE users SET role='admin',is_super_admin=1 WHERE phone='13900000002'")
+        from tests.client import provision_async_admin
+        await provision_async_admin(manager, self.app.state.database.path,
+            {'name':'管理员','phone':'13900000002','password':'async-test-only'})
         ship=await manager.post(f'/api/admin/orders/{oid2}/ship',json={'carrier':'顺丰','tracking_no':'SF1234567890'})
         self.assertEqual(ship.status_code,200,ship.text)
         receive=await c.post(f'/api/orders/{oid2}/receive')

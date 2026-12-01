@@ -11,10 +11,33 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tests import SEARCH_SERVICE_ENVIRONMENT
+
 ENABLED = os.getenv('SEARCH_INTEGRATION_TESTS') == '1'
-ES_URL = os.getenv('ELASTICSEARCH_URL', 'http://127.0.0.1:9200')
-MQ_URL = os.getenv('RABBITMQ_URL', 'amqp://guest:guest@127.0.0.1:5672/')
-ENV = {'ELASTICSEARCH_URL': ES_URL, 'RABBITMQ_URL': MQ_URL, 'REDIS_URL': '',
+
+
+def search_integration_environment(path=None):
+    defaults = {'ELASTICSEARCH_URL': 'http://127.0.0.1:9200',
+                'RABBITMQ_URL': 'amqp://guest:guest@127.0.0.1:5672/'}
+    if not ENABLED:
+        return dict.fromkeys(defaults, '')
+    from app.config import load_environment
+    with patch.dict(os.environ):
+        for key in defaults:
+            os.environ.pop(key, None)
+        os.environ.update(SEARCH_SERVICE_ENVIRONMENT)
+        load_environment(path)
+        settings = {key: os.environ.get(key, default).strip()
+                    for key, default in defaults.items()}
+    if not all(settings.values()):
+        raise ValueError('SEARCH_INTEGRATION_TESTS=1 需要非空 ELASTICSEARCH_URL 和 RABBITMQ_URL；请检查已导出的环境变量或 .env 配置')
+    return settings
+
+
+ENV = search_integration_environment()
+ES_URL = ENV['ELASTICSEARCH_URL']
+MQ_URL = ENV['RABBITMQ_URL']
+ENV = ENV | {'REDIS_URL': '',
        'SEARCH_SYNC_SECONDS': '0.3', 'SEARCH_RECONCILE_SECONDS': '3600'}
 
 

@@ -3,6 +3,7 @@ import secrets
 import os
 from contextlib import contextmanager
 from pathlib import Path
+from app.refund_status import REFUND_STATUS_BACKFILL, REFUND_STATUS_VALUES
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS catalog_cache_state (
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS cart_items (
 CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','paid','cancelled')),
+    refund_status TEXT NOT NULL DEFAULT 'none' CHECK(refund_status IN ('none','pending','approved','rejected')),
     subtotal INTEGER NOT NULL, shipping_fee INTEGER NOT NULL, total INTEGER NOT NULL,
     recipient TEXT NOT NULL, phone TEXT NOT NULL, address TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
@@ -166,6 +168,7 @@ MIGRATIONS = {
     },
     'orders': {
         'request_hash': "TEXT NOT NULL DEFAULT ''",
+        'refund_status': "TEXT NOT NULL DEFAULT 'none' CHECK(refund_status IN " + REFUND_STATUS_VALUES + ")",
         'fulfillment_status': "TEXT NOT NULL DEFAULT 'unfulfilled' CHECK(fulfillment_status IN ('unfulfilled','shipped','completed'))",
         'carrier': "TEXT NOT NULL DEFAULT ''",
         'tracking_no': "TEXT NOT NULL DEFAULT ''",
@@ -245,6 +248,7 @@ class Database:
                     # Existing administrators managed the entire platform before store permissions.
                     if table == 'users' and 'is_super_admin' not in columns:
                         connection.execute("UPDATE users SET is_super_admin=1 WHERE role='admin'")
+                connection.execute(REFUND_STATUS_BACKFILL)
                 connection.executemany(
                     """INSERT OR IGNORE INTO products
                     (id,name,subtitle,category,price,original_price,stock,image,badge,color,description,sales)
