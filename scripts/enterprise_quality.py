@@ -52,7 +52,7 @@ class AcceptanceTests(unittest.TestCase):
             connection.execute('INSERT INTO users(id,phone,name,password_hash,role,is_super_admin) VALUES (?,?,?,?,?,?)',
                 (user_id, f'139{user_id:08d}', f'测试用户{user_id}', self.password_hash,
                  'admin' if admin else 'customer', int(admin)))
-            connection.execute('INSERT INTO sessions VALUES (?,?,?)',
+            connection.execute('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,?)',
                                (token_hash(token), user_id, int(time.time()) + 3600))
         client = Client(self.app)
         client.cookies['heima_session'] = token

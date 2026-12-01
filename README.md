@@ -162,6 +162,10 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 先用单进程初始化数据库，再在 `.env` 设置 `MYSQL_INITIALIZE_SCHEMA=0` 后运行 `python run.py --workers 4`。连接池、准入和登录限流均按进程独立，4个进程配置 `DB_POOL_SIZE=32` 最多占用128条数据库连接；需按本机MySQL连接上限调整。
 
+登录窗口 Phase 1 MVP 增加手机号验证码、微信网站扫码登录、JWT 双令牌及 users/credentials/sessions 三表身份与会话管理，旧密码登录继续兼容。详见 [登录 MVP 配置与验收](docs/LOGIN_MVP.md)。启用短信或微信新登录后，验证码与 OAuth challenge 使用单进程状态，必须使用 --workers 1；此限制优先于上面的通用多 worker 示例，启动脚本也会检查。外部短信/微信未配置时相应入口明确禁用，不会模拟发送成功。
+
+短信登录只复用已有可信手机凭证；未绑定短信身份的旧密码账号返回 409 并引导密码登录或客服核实，不按手机号自动合并账号、资料和资产。历史版本若已发生自动合并，需另行核实相关账号，本补丁不会追溯重分配真实数据。
+
 ## 功能
 
 - 商品：首页精选、分类、搜索、价格排序、人气排序、新品排序、分页、商品详情。
@@ -413,7 +417,15 @@ Apple Silicon 上 7.17 自带的 JDK 与机器学习原生组件是 x86_64，需
 
 栅格商品图片无需额外依赖；目录含 SVG 演示素材时，可安装 CairoSVG：`.venv/bin/pip install -e '.[visual]'`。设置 `VISUAL_SEARCH_INDEX_PATH`（默认 `data/visual-search`）和 `VISUAL_SEARCH_CANDIDATES`（默认 200，允许 20–1000），首次部署或图片特征算法升级后运行 `.venv/bin/python scripts/rebuild_visual_index.py`。脚本只读取当前上架、有库存且店铺营业的商品图。商品图、库存或店铺营业状态变化后，搜索会按目录版本增量更新本地特征索引；类目和库存仍由 SQL 实时过滤。
 
-若本地特征索引未配置，仍可用文字搜索；如显式配置旧版兼容用的 `PHOTO_SEARCH_API_KEY`，系统会优先使用本地特征搜索，否则可将处理后的图片发给所配置的关键词识别服务。上传照片在浏览器压缩至最长边 1280 像素、最多 2 MB，后端再次验证并移除 EXIF 等元数据。两种模式均使用每客户端每分钟 5 次、全局每分钟 30 次、同时最多 2 次请求的限流；配置 `REDIS_URL` 后分钟配额在多进程间共享。若应用位于反向代理后，可设置 `PHOTO_SEARCH_TRUSTED_PROXY`。
+2026-11-28 的透明背景统一处理将图片索引升级为 manifest v3（`pHash-color-layout-edge-white-v2`）；已有 v2 索引需重新运行上述重建命令后再启用本地图片搜索，不能混用旧特征。重建成功后原子替换索引，全部商品图不可读时保留原索引文件；暂时缺图按 30 秒冷却重试，目录版本变化也可触发恢复。
+
+macOS 使用 Homebrew 时，还需运行 `brew install cairo` 安装 Cairo 原生库。如果仍提示找不到 `libcairo.2.dylib`，在本地 `.env` 设置 `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib`（Intel Homebrew 通常为 `/usr/local/lib`；已有路径时用冒号追加），再运行索引脚本并重启商城。浏览器检查 `GET /api/search/photo/status`，响应应为 `{"enabled":true,"mode":"visual"}`。静态图片请求返回 `304 Not Modified` 表示命中缓存，不是图片识别失败；排查识别应查看状态响应和实际的 `POST /api/search/photo` 响应。
+
+选图后会先打开本地裁剪区，默认保留整张图片。支持鼠标或触屏拖动选区、拖拽四角调整大小、重新框选，也可用方向键移动、Shift + 方向键调整大小。点击“使用裁剪区域”或“使用整张图片”后查看预览；“重新裁剪”始终使用原图，取消重裁则保留上次确认结果。裁剪在浏览器内完成，点击“开始搜索”后才发送处理后的图片。原图支持 JPG、PNG、WebP，最大 15 MB、3200 万像素。
+
+裁剪原图和预览使用浏览器本地 `blob:` URL，页面 CSP 的 `img-src` 需包含 `blob:`（两个后端入口均已配置）。若有效图片选中后提示无法读取，并且控制台出现 CSP 图片拦截，检查实际页面响应头及反向代理附加的策略。更新后端响应头后，未启用热重载的进程需重启，再刷新页面。真实页面浏览器回归：`PHOTO_BROWSER_TESTS=1 .venv/bin/python -m pytest tests/test_photo_crop_browser.py -q`，需 Chrome 和支持内置 WebSocket 的 Node.js；测试使用临时数据库和图片，不调用外部识别 API。
+
+若本地特征索引未配置，仍可用文字搜索；如显式配置旧版兼容用的 `PHOTO_SEARCH_API_KEY`，系统会优先使用本地特征搜索，否则可将处理后的图片发给所配置的关键词识别服务。上传照片在浏览器裁剪后压缩至最长边 1280 像素、最多 2 MB，并将透明背景铺为白色 JPEG，后端再次验证并移除 EXIF 等元数据。两种模式均使用每客户端每分钟 5 次、全局每分钟 30 次、同时最多 2 次请求的限流；配置 `REDIS_URL` 后分钟配额在多进程间共享。若应用位于反向代理后，可设置 `PHOTO_SEARCH_TRUSTED_PROXY`。
 
 接口：`GET /api/search/photo/status` 返回 `{enabled, mode}`；`POST /api/search/photo` 接收 `{filename, data_base64, category?, store_id?}`，返回 `{mode, keywords, items, total, has_more}`，最多展示 12 件商品。`mode` 为 `visual` 时 `keywords` 为空，`total` 是实际返回数，`has_more` 表示当前候选中还有符合业务过滤的商品。写请求沿用 `X-Requested-With: HeimaMall` 与同源校验。回归测试：`.venv/bin/python -m pytest tests/test_photo_search.py tests/test_photo_search_blackbox.py tests/test_photo_search_whitebox.py tests/test_visual_search.py -q`；测试不下载模型、不调用外部 API。
 

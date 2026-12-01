@@ -27,7 +27,7 @@ async def create_session(connection, user_id: int) -> str:
     token = secrets.token_urlsafe(32)
     now = int(time.time())
     await connection.execute('DELETE FROM sessions WHERE expires_at <= ?', (now,))
-    await connection.execute('INSERT INTO sessions VALUES (?,?,?)', (token_hash(token), user_id, now + SESSION_SECONDS))
+    await connection.execute('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,?)', (token_hash(token), user_id, now + SESSION_SECONDS))
     return token
 
 

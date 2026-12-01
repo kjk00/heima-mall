@@ -10,7 +10,7 @@ from app.database import transaction
 from app.mysql import MySQLDatabase
 from app.config import load_environment
 
-TABLES = ('stores', 'users', 'products', 'coupons', 'orders', 'order_items', 'sessions',
+TABLES = ('stores', 'users', 'credentials', 'products', 'coupons', 'orders', 'order_items', 'sessions',
           'cart_items', 'addresses', 'user_coupons', 'refunds', 'tracking_events',
           'browsing_history', 'reviews', 'comments', 'conversations', 'support_messages')
 

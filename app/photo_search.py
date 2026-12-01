@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from app.errors import MallError
 from app.image_validation import image_extension
+from app.visual_search import await_image_operation, white_background_rgb
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -42,7 +43,7 @@ def prepare_image(encoded):
     with Image.open(io.BytesIO(content)) as original:
         image = ImageOps.exif_transpose(original)
         image.thumbnail((1280, 1280))
-        image = image.convert('RGB')
+        image = white_background_rgb(image)
         output = io.BytesIO()
         image.save(output, format='JPEG', quality=85)
     return 'data:image/jpeg;base64,' + base64.b64encode(output.getvalue()).decode('ascii')
@@ -230,52 +231,61 @@ class PhotoSearch:
             return await self.request_keywords(image)
 
     async def prepare_visual_image(self, encoded, host):
-        if self.mode != 'visual':
+        """Prepare one image inside the caller's full-request reservation."""
+        if await asyncio.to_thread(lambda: self.mode) != 'visual':
             raise MallError(503, '本地图片搜索尚未配置，请先使用文字搜索')
-        with self.reserve(host):
-            if not await asyncio.to_thread(self._shared_reserve, host):
-                raise MallError(429, '识别次数较多，请一分钟后再试')
-            image = await asyncio.to_thread(prepare_image, encoded)
-            return base64.b64decode(image.partition(',')[2], validate=True)
+        if not await asyncio.to_thread(self._shared_reserve, host):
+            raise MallError(429, '识别次数较多，请一分钟后再试')
+        image = await asyncio.to_thread(prepare_image, encoded)
+        return base64.b64decode(image.partition(',')[2], validate=True)
 
 
 async def photo_search_status(request):
     service = request.app.state.photo_search
-    return {'enabled': service.enabled, 'mode': service.mode}
+    mode = await asyncio.to_thread(lambda: service.mode)
+    return {'enabled': mode != 'disabled', 'mode': mode}
+
+
+async def _search_visual_photo(payload, request, connection):
+    from app.shops import product_data
+
+    service = request.app.state.photo_search
+    image_bytes = await service.prepare_visual_image(
+        payload.data_base64, service.client_host(request))
+    ids = await service.visual_search.search_image(
+        image_bytes, connection, request.app.state.storage,
+        category=payload.category, store_id=payload.store_id)
+    if not ids:
+        return {'mode': 'visual', 'keywords': [], 'items': [], 'total': 0, 'has_more': False}
+    placeholders = ','.join('?' for _ in ids)
+    filters = [
+        'is_active=1', 'stock>0',
+        'store_id IN (SELECT id FROM stores WHERE is_active=1)',
+        f'id IN ({placeholders})',
+    ]
+    arguments = list(ids)
+    if payload.category:
+        filters.append('category=?')
+        arguments.append(payload.category)
+    if payload.store_id is not None:
+        filters.append('store_id=?')
+        arguments.append(payload.store_id)
+    rows = (await connection.execute(
+        'SELECT * FROM products WHERE ' + ' AND '.join(filters), arguments)).fetchall()
+    fresh = {row['id']: row for row in rows}
+    matches = [fresh[product_id] for product_id in ids if product_id in fresh]
+    items = [await product_data(row, connection) for row in matches[:12]]
+    return {'mode': 'visual', 'keywords': [], 'items': items,
+            'total': len(items), 'has_more': len(matches) > 12}
 
 
 async def search_photo(payload, request, connection):
     from app.admin import search_pattern
     from app.shops import product_data
     service = request.app.state.photo_search
-    if service.mode == 'visual':
-        image_bytes = await service.prepare_visual_image(
-            payload.data_base64, service.client_host(request))
-        ids = await service.visual_search.search_image(
-            image_bytes, connection, request.app.state.storage,
-            category=payload.category, store_id=payload.store_id)
-        if not ids:
-            return {'mode': 'visual', 'keywords': [], 'items': [], 'total': 0, 'has_more': False}
-        placeholders = ','.join('?' for _ in ids)
-        filters = [
-            'is_active=1', 'stock>0',
-            'store_id IN (SELECT id FROM stores WHERE is_active=1)',
-            f'id IN ({placeholders})',
-        ]
-        arguments = list(ids)
-        if payload.category:
-            filters.append('category=?')
-            arguments.append(payload.category)
-        if payload.store_id is not None:
-            filters.append('store_id=?')
-            arguments.append(payload.store_id)
-        rows = (await connection.execute(
-            'SELECT * FROM products WHERE ' + ' AND '.join(filters), arguments)).fetchall()
-        fresh = {row['id']: row for row in rows}
-        matches = [fresh[product_id] for product_id in ids if product_id in fresh]
-        items = [await product_data(row, connection) for row in matches[:12]]
-        return {'mode': 'visual', 'keywords': [], 'items': items,
-                'total': len(items), 'has_more': len(matches) > 12}
+    if await asyncio.to_thread(lambda: service.mode) == 'visual':
+        with service.reserve(service.client_host(request)):
+            return await await_image_operation(_search_visual_photo(payload, request, connection))
     keywords = await service.recognize(payload.data_base64, service.client_host(request))
     if not keywords:
         return {'mode': 'keywords', 'keywords': [], 'items': [], 'total': 0, 'has_more': False}

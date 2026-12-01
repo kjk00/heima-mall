@@ -10,6 +10,11 @@ import secrets
 import sqlite3
 
 ROOT = Path(__file__).resolve().parent.parent
+SESSION_ADDITIONS = {
+    'kind': "VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'legacy'",
+    'refresh_hash': "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+    'client': "VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+}
 
 
 def translate_sql(sql):
@@ -160,6 +165,10 @@ class MySQLDatabase:
             for statement in statements:
                 if statement.strip():
                     connection.execute(statement)
+            for column, ddl in SESSION_ADDITIONS.items():
+                if not connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
+                                          (self.name, 'sessions', column)).fetchone():
+                    connection.execute(f'ALTER TABLE sessions ADD COLUMN {column} {ddl}')
             exists = connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
                                         (self.name, 'orders', 'request_hash')).fetchone()
             if not exists:

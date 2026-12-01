@@ -53,12 +53,23 @@ function showDialog(id) {
 
 function closeDialog(id) { document.getElementById(id).close(); }
 
-async function api(path, options = {}) {
+let authRefreshPromise = null;
+async function api(path, options = {}, retryAuth = true) {
   const response = await fetch(`/api${path}`, {
     ...options,
     credentials: 'same-origin',
     headers: {'Content-Type': 'application/json', 'X-Requested-With': 'HeimaMall', ...options.headers},
   });
+  if (response.status === 401 && retryAuth && state.authOptions?.jwt &&
+      (path === '/auth/me' || !path.startsWith('/auth/'))) {
+    if (!authRefreshPromise) {
+      authRefreshPromise = fetch('/api/auth/refresh', {
+        method: 'POST', credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json', 'X-Requested-With': 'HeimaMall'}, body: '{}',
+      }).then(result => result.ok, () => false).finally(() => { authRefreshPromise = null; });
+    }
+    if (await authRefreshPromise) return api(path, options, false);
+  }
   const data = await response.json();
   if (!response.ok) {
     let message = data.detail;
@@ -102,23 +113,31 @@ async function refreshCaptcha() {
 function setAuthMode(mode) {
   state.authMode = mode;
   const register = mode === 'register';
+  const sms = mode === 'sms';
   $('#auth-title').textContent = register ? '遇见你的新喜欢' : '欢迎回来';
   $('#auth-description').textContent = register ? '注册账号，从一件好物开始。' : '登录，收藏生活里的每一份喜欢。';
   $('#auth-submit').textContent = register ? '创建账号' : '登录';
   $('#name-field').hidden = !register;
   $('#name-field input').required = register;
-  $('#captcha-field').hidden = register;
-  $('#captcha-field [name="captcha_code"]').required = !register;
+  $('#password-field').hidden = sms;
+  $('#auth-form [name="password"]').disabled = sms;
+  $('#sms-code-field').hidden = !sms;
+  $('#auth-form [name="sms_code"]').disabled = !sms;
+  $('#auth-form [name="sms_code"]').required = sms;
+  $('#captcha-field').hidden = register || sms;
+  $('#captcha-field [name="captcha_code"]').required = !register && !sms;
+  $('#captcha-field [name="captcha_code"]').disabled = register || sms;
+  $('#auth-form [name="captcha_id"]').disabled = register || sms;
   $('#auth-form [name="password"]').autocomplete = register ? 'new-password' : 'current-password';
   $('#auth-error').textContent = '';
   document.querySelectorAll('[data-auth]').forEach(button => button.classList.toggle('active', button.dataset.auth === mode));
-  if (!register) refreshCaptcha();
+  if (!register && !sms) refreshCaptcha();
 }
 
 function requestLogin(productId = null, afterAuth = null) {
   state.pendingAdd = productId;
   state.afterAuth = afterAuth;
-  setAuthMode('login');
+  setAuthMode(state.authOptions?.sms ? 'sms' : 'login');
   showDialog('auth-dialog');
 }
 
@@ -499,17 +518,20 @@ document.querySelectorAll('dialog').forEach(dialog => {
   });
 });
 
-$('#auth-form').addEventListener('submit', async event => {
+async function submitAuth(event) {
   event.preventDefault();
   const button = $('#auth-submit');
   if (button.disabled) return;
   button.disabled = true;
   $('#auth-error').textContent = '';
   const values = Object.fromEntries(new FormData(event.target));
-  if (state.authMode === 'login') delete values.name;
-  else { delete values.captcha_id; delete values.captcha_code; }
+  if (state.authMode !== 'register') delete values.name;
+  if (state.authMode === 'sms') { values.code = values.sms_code; delete values.sms_code; }
+  else delete values.sms_code;
+  if (state.authMode !== 'login') { delete values.captcha_id; delete values.captcha_code; }
   try {
-    state.user = await api(`/auth/${state.authMode}`, {method: 'POST', body: JSON.stringify(values)});
+    const endpoint = state.authMode === 'sms' ? 'sms/login' : state.authMode;
+    state.user = await api('/auth/' + endpoint, {method: 'POST', body: JSON.stringify(values)});
     publishShopChange('session');
     const pendingAdd = state.pendingAdd;
     const afterAuth = state.afterAuth;
@@ -530,9 +552,79 @@ $('#auth-form').addEventListener('submit', async event => {
     if (state.authMode === 'login') refreshCaptcha();
   }
   finally { button.disabled = false; }
-});
+}
+$('#auth-form').addEventListener('submit', submitAuth);
 
 $('#captcha-image').addEventListener('click', refreshCaptcha);
+
+let smsRetryAt = 0;
+let smsRetryTimer = null;
+function updateSmsCountdown() {
+  const seconds = Math.max(0, Math.ceil((smsRetryAt - Date.now()) / 1000));
+  const button = $('#sms-send-button');
+  button.disabled = seconds > 0 || !state.authOptions?.sms;
+  button.textContent = seconds > 0 ? seconds + ' 秒后重试' : '获取验证码';
+  if (!seconds && smsRetryTimer) { clearInterval(smsRetryTimer); smsRetryTimer = null; }
+}
+
+async function sendSmsCode() {
+  const phone = $('#auth-form [name="phone"]').value.trim();
+  if (!/^1[3-9][0-9]{9}$/.test(phone)) { $('#auth-error').textContent = '请输入正确的 11 位手机号'; return; }
+  $('#sms-send-button').disabled = true;
+  $('#auth-error').textContent = '';
+  try {
+    const result = await api('/auth/sms/send', {method: 'POST', body: JSON.stringify({phone})});
+    smsRetryAt = Date.now() + result.retry_after * 1000;
+    updateSmsCountdown();
+    if (!smsRetryTimer) smsRetryTimer = setInterval(updateSmsCountdown, 1000);
+    toast('验证码已发送，请查看手机短信');
+    $('#auth-form [name="sms_code"]').focus();
+  } catch (error) { $('#auth-error').textContent = friendlyError(error); updateSmsCountdown(); }
+}
+$('#sms-send-button').addEventListener('click', sendSmsCode);
+
+$('#wechat-login-button').addEventListener('click', async () => {
+  const button = $('#wechat-login-button');
+  button.disabled = true;
+  $('#auth-error').textContent = '';
+  try {
+    const result = await api('/auth/wechat/start', {method: 'POST', body: '{}'});
+    const target = new URL(result.authorize_url);
+    if (target.protocol !== 'https:' || target.hostname !== 'open.weixin.qq.com') throw new Error('微信授权地址无效');
+    window.location.assign(target.href);
+  } catch (error) { $('#auth-error').textContent = friendlyError(error); button.disabled = !state.authOptions?.wechat; }
+});
+
+async function loadAuthOptions() {
+  try { state.authOptions = await api('/auth/options'); }
+  catch (_error) { state.authOptions = {sms: false, wechat: false, jwt: false}; }
+  const options = state.authOptions;
+  const smsTab = document.querySelector('[data-auth="sms"]');
+  smsTab.disabled = !options.sms;
+  smsTab.title = options.sms ? '使用已验证的手机号登录' : '短信服务尚未配置';
+  $('#wechat-login-button').disabled = !options.wechat;
+  $('#wechat-login-button').title = options.wechat ? '前往微信扫码授权' : '微信登录尚未配置';
+  $('#auth-provider-hint').textContent = options.sms || options.wechat
+    ? '验证后安全登录；验证码 5 分钟有效。'
+    : '短信与微信登录尚未配置，可使用账号密码登录。';
+  updateSmsCountdown();
+}
+
+async function completeWechatLogin() {
+  const url = new URL(window.location.href);
+  const code = url.searchParams.get('code');
+  const oauthState = url.searchParams.get('state');
+  if (!code && !oauthState) return;
+  url.searchParams.delete('code'); url.searchParams.delete('state');
+  history.replaceState(null, '', url.pathname + url.search + url.hash);
+  if (!code || !oauthState) { toast('微信授权信息不完整，请重新扫码'); return; }
+  try {
+    state.user = await api('/auth/wechat/login', {method: 'POST', body: JSON.stringify({code, state: oauthState})});
+    publishShopChange('session');
+    updateAccount();
+    toast('欢迎你，' + state.user.name);
+  } catch (error) { requestLogin(); $('#auth-error').textContent = friendlyError(error); }
+}
 
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault();
@@ -563,7 +655,7 @@ $('#checkout-form').addEventListener('submit', async event => {
 $('#account-button').addEventListener('click', () => {
   if (!state.user) { requestLogin(); return; }
   $('#profile-name').textContent = state.user.name;
-  $('#profile-phone').textContent = state.user.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1 **** $2');
+  $('#profile-phone').textContent = state.user.phone ? state.user.phone.replace(/(\d{3})\d{4}(\d{4})/, '$1 **** $2') : '未绑定手机号';
   showDialog('account-dialog');
 });
 $('#cart-button').addEventListener('click', () => openCart().catch(error => toast(friendlyError(error))));
@@ -600,6 +692,8 @@ document.querySelectorAll('[data-nav]').forEach(button => button.addEventListene
 
 async function initialize() {
   mountIcons();
+  await loadAuthOptions();
+  await completeWechatLogin();
   window.mallFeatures?.loadStores().catch(()=>{});
   $('#year').textContent = new Date().getFullYear();
   const results = await Promise.allSettled([loadProducts(), api('/categories'), api('/auth/me')]);

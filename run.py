@@ -24,7 +24,7 @@ def main():
     parser.add_argument('--backend', choices=['auto', 'stdlib', 'fastapi'], default='fastapi')
     parser.add_argument('--workers', type=int, default=1, help='FastAPI工作进程数；每个进程拥有独立连接池')
     arguments = parser.parse_args()
-    required = ['fastapi', 'uvicorn', 'jinja2', 'sqlalchemy', 'aiomysql', 'redis', 'greenlet', 'PIL']
+    required = ['fastapi', 'uvicorn', 'jinja2', 'sqlalchemy', 'aiomysql', 'redis', 'greenlet', 'PIL', 'jwt', 'aiohttp']
     import os
     if os.getenv('DATABASE_BACKEND', 'mysql') == 'sqlite':
         required.append('aiosqlite')
@@ -34,6 +34,11 @@ def main():
         parser.error('异步服务依赖尚未安装，请运行 pip install -r requirements.txt')
     if not 1 <= arguments.workers <= 16:
         parser.error('--workers必须为1–16')
+    if arguments.workers > 1:
+        from app.auth_mvp import AuthService
+        auth = AuthService()
+        if auth.sms_enabled or auth.wechat_enabled:
+            parser.error('短信/微信登录 MVP 使用单进程验证码状态，请设置 --workers 1')
     if use_fastapi:
         import uvicorn
         uvicorn.run('app.main:app', host=arguments.host, port=arguments.port, workers=arguments.workers,

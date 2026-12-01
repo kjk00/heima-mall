@@ -46,6 +46,18 @@ class Session(Base):
     token_hash: Mapped[str] = mapped_column(Text, primary_key=True, nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey('users.id'), primary_key=False, nullable=False)
     expires_at: Mapped[int] = mapped_column(BigInteger, primary_key=False, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=FetchedValue())
+    refresh_hash: Mapped[str] = mapped_column(Text, nullable=False, server_default=FetchedValue())
+    client: Mapped[str] = mapped_column(Text, nullable=False, server_default=FetchedValue())
+
+
+class Credential(Base):
+    __tablename__ = 'credentials'
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey('users.id'), nullable=False)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    identifier: Mapped[str] = mapped_column(Text, nullable=False)
+    verified_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 class Product(Base):
     __tablename__ = 'products'

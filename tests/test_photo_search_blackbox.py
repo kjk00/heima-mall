@@ -31,6 +31,16 @@ class PhotoSearchBlackBoxTests(unittest.TestCase):
         self.assertNotIn(b'photo-search-camera', response['body'])
         self.assertNotIn(b'capture="environment"', response['body'])
 
+    def test_b00a_photo_picker_offers_accessible_local_crop_controls(self):
+        body = self.client.get('/')['body'].decode()
+        for suffix in ('crop', 'crop-stage', 'crop-image', 'crop-selection', 'crop-apply',
+                       'crop-whole', 'crop-cancel', 'crop-reset', 'crop-edit'):
+            with self.subTest(control=suffix):
+                self.assertEqual(body.count(f'id="photo-search-{suffix}"'), 1)
+        self.assertIn('aria-describedby="photo-search-crop-help photo-search-crop-size"', body)
+        self.assertIn('Shift + 方向键', body)
+        self.assertEqual(body.count('data-crop-handle='), 4)
+
     def enable(self, result=None, error=None):
         service = photo_search.PhotoSearch('black-box-key')
         service.request_keywords = AsyncMock(side_effect=error, return_value=result)

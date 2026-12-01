@@ -13,7 +13,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.database import Database
-from app.mysql import MySQLDatabase, Row, translate_sql
+from app.mysql import MySQLDatabase, Row, translate_sql, SESSION_ADDITIONS
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -210,6 +210,10 @@ class AsyncDatabase:
             for sql in (ROOT / 'app/mysql_schema.sql').read_text().split(';'):
                 if sql.strip():
                     await connection.execute(sql)
+            for column, ddl in SESSION_ADDITIONS.items():
+                if not (await connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
+                                                 (self.settings.name, 'sessions', column))).fetchone():
+                    await connection.execute(f'ALTER TABLE sessions ADD COLUMN {column} {ddl}')
             exists = (await connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
                 (self.settings.name, 'orders', 'request_hash'))).fetchone()
             if not exists:

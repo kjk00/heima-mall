@@ -12,3 +12,13 @@
 
 .cart-unavailable{color:#bf7182!important}.order-status.unfulfilled{background:#faf0df;color:#b19059}.order-status.shipped{background:#eaf0f9;color:#7084aa}.order-status.completed{background:#eaf2ea;color:#5c8863}.order-shipping{display:flex;align-items:center;gap:9px;padding:11px;background:#f6f1fa;border-radius:7px;color:#a48bb5;font-size:10px;overflow-wrap:anywhere}.order-shipping .icon{width:17px;height:17px}.order-shipping small{display:block;font-size:9px;color:#8c9c8a;margin-top:3px}.detail-description{white-space:pre-line}.hero-product-note>div{min-width:0}.hero-product-note>div>span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.hero-product-note small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.hero-product-note button{flex-shrink:0}
 .order-status.expired{color:#ae9bbb;background:#f3eff6}
+
+/* Phase 1 Web login: preserve the existing modal palette and spacing. */
+.auth-modal .auth-tabs button{width:auto;flex:1;white-space:nowrap}
+.auth-modal .auth-tabs button:disabled,.auth-alternative button:disabled{opacity:.5;cursor:not-allowed}
+.sms-code-row{display:flex;gap:8px;align-items:center}
+.sms-code-row input{flex:1;min-width:0}
+.sms-code-row .button{flex-shrink:0;margin-top:6px;padding:11px 10px;font-size:11px}
+.auth-alternative{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}
+.auth-alternative .button{border:1px solid #e7dfee;color:#52785c;background:#f5faf6}
+.auth-alternative .modal-hint{line-height:1.7;margin-top:10px}

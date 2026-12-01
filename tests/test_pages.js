@@ -35,7 +35,7 @@ function environment(path='/',storage=memoryStorage()) {
   const location={pathname:path,href:`http://testserver${path}`};
   const entries=[{path,state:null}];let position=0;
   const requests=[], discussionProducts=[];
-  const window={scrollY:0,addEventListener:(type,fn)=>listen(windowEvents,type,fn),
+  const window={location,scrollY:0,addEventListener:(type,fn)=>listen(windowEvents,type,fn),
     scrollTo({top}){this.scrollY=top;},matchMedia:()=>({matches:true}),
     mallFeatures:{async productOpened(p){discussionProducts.push(p.id);},accountChanged(){},reset(){},async loadStores(){}},
   };
@@ -46,13 +46,14 @@ function environment(path='/',storage=memoryStorage()) {
   };
   const ctx={window,history,location,document:{title:'黑马商城',body:{style:{}},
     querySelector:element,getElementById:id=>element('#'+id),querySelectorAll:()=>[],addEventListener:(type,fn)=>listen(documentEvents,type,fn)},
-    URLSearchParams,localStorage:storage,setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,requestAnimationFrame:fn=>fn(),
+    URL,URLSearchParams,localStorage:storage,setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,requestAnimationFrame:fn=>fn(),
     fetch:async url=>{requests.push(url);return env.respond(url);},
   };
   element('#catalog-title').innerHTML='全部好物';
   const env={window,ctx,element,location,history,entries,requests,discussionProducts,lastPop:null,
     async respond(url){
       const u=new URL(url,'http://testserver');
+      if(u.pathname==='/api/auth/options')return response({sms:false,wechat:false,jwt:false});
       if(u.pathname==='/api/products'){
         const id=Number(u.searchParams.get('store_id'))||2;
         return response({items:[product(1,id),product(2,id)],total:2,page_size:12});

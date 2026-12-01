@@ -86,6 +86,35 @@ class RegisterInput(LoginInput):
 
 
 @dataclass
+class SmsSendInput:
+    phone: str
+    __pydantic_config__ = {'extra': 'forbid'}
+
+    def __post_init__(self):
+        self.phone = text(self.phone, '手机号', 11, 11, r'1[3-9][0-9]{9}')
+
+
+@dataclass
+class SmsLoginInput(SmsSendInput):
+    code: str
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.code = text(self.code, '短信验证码', 6, 6, r'[0-9]{6}')
+
+
+@dataclass
+class WechatLoginInput:
+    code: str
+    state: str
+    __pydantic_config__ = {'extra': 'forbid'}
+
+    def __post_init__(self):
+        self.code = text(self.code, '微信授权码', 1, 256, r'[A-Za-z0-9_-]+')
+        self.state = text(self.state, '登录状态', 24, 100, r'[A-Za-z0-9_-]+')
+
+
+@dataclass
 class CartInput:
     product_id: int
     quantity: int = 1

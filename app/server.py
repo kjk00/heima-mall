@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-from app import admin, logic, features, shops, photo_search
+from app import admin, logic, features, shops, photo_search, auth_mvp
 from app.database import Database
 from app.cache import CatalogCache
 from app.config import load_environment
@@ -31,7 +31,7 @@ from app.security import hash_password
 ROOT = Path(__file__).resolve().parent.parent
 SECURITY_HEADERS = [('X-Content-Type-Options', 'nosniff'), ('X-Frame-Options', 'DENY'),
     ('Referrer-Policy', 'strict-origin-when-cross-origin'),
-    ('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")]
+    ('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")]
 
 
 class CookieResponse:
@@ -69,6 +69,7 @@ class MallApplication:
         self.state.media_root = self.state.database.path.parent / 'uploads'
         self.state.storage = ObjectStorage.from_environment(self.state.media_root)
         self.state.photo_search = photo_search.PhotoSearch.from_environment()
+        self.state.auth_mvp = auth_mvp.AuthService()
         self.routes = [(route, re.compile('^' + re.sub(r'\{(\w+)\}', r'(?P<\1>[^/]+)', route.path) + '$')) for route in ROUTES]
 
     def __call__(self, environ, start_response):
@@ -189,7 +190,7 @@ class MallApplication:
                     raise MallError(422, '排序方式不正确')
             if route.operation in {'admin_products', 'admin_orders', 'admin_users'}:
                 arguments.update(admin.query_arguments(query, route.operation))
-            module = {'shops': shops, 'features': features, 'photo_search': photo_search}.get(route.module)
+            module = {'shops': shops, 'features': features, 'photo_search': photo_search, 'auth_mvp': auth_mvp}.get(route.module)
             handler = getattr(module or (admin if route.operation.startswith('admin_') else logic), route.operation)
             parameters = inspect.signature(handler).parameters
             if route.module:

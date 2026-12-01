@@ -205,7 +205,8 @@ class PhotoRecognitionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(configured.api_key, 'key')
         self.assertEqual(configured.base_url, 'https://vision.example/v1')
         self.assertEqual(configured.model, 'model-x')
-        with patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {'VISUAL_SEARCH_INDEX_PATH': directory}, clear=True):
             defaults = photo_search.PhotoSearch.from_environment()
         self.assertFalse(defaults.enabled)
         self.assertEqual(defaults.model, 'gpt-4.1-mini')

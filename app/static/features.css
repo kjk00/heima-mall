@@ -23,6 +23,25 @@
 .photo-search-preview { display: flex; flex-direction: column; align-items: center; gap: 8px; margin: 16px 0; background: #faf8fd; border: 1px dashed #d8cde9; border-radius: 12px; padding: 12px; }
 .photo-search-preview img { max-width: 100%; height: 200px; object-fit: contain; border-radius: 8px; }
 .photo-search-preview button { font-size: 12px; color: var(--purple); }
+.photo-search-preview-actions { display: flex; gap: 20px; }
+.photo-search-crop { margin: 18px 0; padding: 14px; border: 1px solid #e8dfef; border-radius: 12px; background: #faf8fd; }
+.photo-search-crop h3 { margin: 0; font-size: 15px; color: #68517f; }
+.photo-search-crop .photo-search-hint { margin: 8px 0 12px; }
+.photo-crop-viewport { display: flex; justify-content: center; overflow: hidden; border-radius: 8px; background: #e8e2ee; }
+.photo-crop-stage { position: relative; max-width: 100%; min-width: 0; overflow: hidden; touch-action: none; user-select: none; cursor: crosshair; }
+.photo-crop-stage > img { display: block; max-width: 100%; max-height: min(340px, 45vh); width: auto; height: auto; pointer-events: none; }
+.photo-crop-selection { position: absolute; border: 2px solid #fff; box-shadow: 0 0 0 9999px #1f142b88; cursor: move; touch-action: none; }
+.photo-crop-selection:focus-visible { outline: 3px solid var(--purple); outline-offset: -5px; }
+.photo-crop-selection button { position: absolute; width: 24px; height: 24px; padding: 0; border: 2px solid #fff; border-radius: 4px; background: var(--purple); touch-action: none; }
+.photo-crop-selection [data-crop-handle="nw"] { left: -2px; top: -2px; cursor: nwse-resize; }
+.photo-crop-selection [data-crop-handle="ne"] { right: -2px; top: -2px; cursor: nesw-resize; }
+.photo-crop-selection [data-crop-handle="sw"] { left: -2px; bottom: -2px; cursor: nesw-resize; }
+.photo-crop-selection [data-crop-handle="se"] { right: -2px; bottom: -2px; cursor: nwse-resize; }
+.photo-crop-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 10px 0 14px; font-size: 12px; color: #775f92; }
+.photo-crop-toolbar button { color: var(--purple); padding: 5px 0; }
+.photo-crop-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.photo-crop-actions .button { padding: 10px 12px; font-size: 12px; }
+.photo-search-crop[aria-busy="true"] .photo-crop-stage { pointer-events: none; opacity: .65; }
 #photo-search-status { font-size: 13px; line-height: 1.8; color: #775f92; min-height: 24px; }
 .photo-search-keywords { display: flex; gap: 8px; flex-wrap: wrap; }
 .photo-search-keywords button { background: #eee6fa; color: #6245b5; padding: 6px 12px; border-radius: 20px; }

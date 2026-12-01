@@ -1,4 +1,4 @@
-from app import admin, logic, features, shops, photo_search
+from app import admin, logic, features, shops, photo_search, auth_mvp
 import asyncio
 import inspect
 import re
@@ -111,12 +111,16 @@ def create_app(database_path: str | Path | None=None):
     application.state.media_root = database.path.parent / 'uploads'
     application.state.storage = ObjectStorage.from_environment(application.state.media_root)
     application.state.photo_search = photo_search.PhotoSearch.from_environment()
+    application.state.auth_mvp = auth_mvp.AuthService()
     templates = Jinja2Templates(directory=ROOT / 'app' / 'templates')
     application.mount('/static', StaticFiles(directory=ROOT / 'app' / 'static'), name='static')
 
     @application.exception_handler(MallError)
     async def business_error(request: Request, error: MallError):
-        return JSONResponse({'detail': error.detail}, status_code=error.status_code)
+        response = JSONResponse({'detail': error.detail}, status_code=error.status_code)
+        if getattr(error, 'clear_auth', False):
+            auth_mvp.clear_tokens(response)
+        return response
 
     @application.exception_handler(SQLAlchemyError)
     @application.exception_handler(sqlite3.DatabaseError)
@@ -134,7 +138,7 @@ def create_app(database_path: str | Path | None=None):
             response.headers['X-Content-Type-Options'] = 'nosniff'
             response.headers['X-Frame-Options'] = 'DENY'
             response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
-            response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
             if request.url.path.startswith('/api/'):
                 response.headers['Cache-Control'] = 'no-store'
             return response
@@ -335,7 +339,7 @@ def create_app(database_path: str | Path | None=None):
     async def admin_user_status(user_id: UserId, payload: UserStatusInput, user: Admin, connection: Connection):
         return (await admin.admin_user_status(user_id, payload, user, connection))
     def feature_endpoint(route):
-        handler=getattr({'shops': shops, 'features': features, 'photo_search': photo_search}[route.module],route.operation)
+        handler=getattr({'shops': shops, 'features': features, 'photo_search': photo_search, 'auth_mvp': auth_mvp}[route.module],route.operation)
         path_names=set(re.findall(r'\{(\w+)\}',route.path))
         async def endpoint(**arguments):
             if route.operation in CatalogCache.OPERATIONS:

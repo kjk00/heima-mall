@@ -70,7 +70,10 @@ async def delete_address(address_id,user,connection):
 
 
 async def settings(user,connection):
-    return dict((await connection.execute('SELECT name,phone,notify_support FROM users WHERE id=?',(user['id'],))).fetchone())
+    from app.auth_mvp import public_phone
+    result = dict((await connection.execute('SELECT name,phone,notify_support FROM users WHERE id=?',(user['id'],))).fetchone())
+    result['phone'] = public_phone(result['phone'])
+    return result
 
 
 async def update_settings(payload,user,connection):

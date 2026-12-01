@@ -12,8 +12,10 @@ import math
 import os
 import re
 import threading
+import time
 import uuid
 from pathlib import Path
+from xml.etree import ElementTree
 
 from app.errors import MallError
 
@@ -21,9 +23,44 @@ LOGGER = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE_NAME = re.compile(r'([a-f0-9]{64}\.(?:png|jpg|webp))')
 ASSET_NAME = re.compile(r'[A-Za-z0-9_-]{1,100}')
-MANIFEST_VERSION = 2
-ALGORITHM = 'pHash-color-layout-edge-v1'
+MANIFEST_VERSION = 3
+ALGORITHM = 'pHash-color-layout-edge-white-v2'
 FEATURE_SHAPE = {'layout': 48, 'histogram': 24, 'edges': 8}
+MISSING_IMAGE_RETRY_SECONDS = 30
+
+
+async def await_image_operation(awaitable):
+    """Keep ownership of image work until its worker actually finishes.
+
+    Cancelling asyncio.to_thread does not stop its thread. Shielding the work
+    and draining it before propagating cancellation keeps concurrency slots and
+    the request's database connection alive for the real operation's lifetime.
+    """
+    work = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not work.cancelled():
+            work.exception()
+        raise
+
+
+def white_background_rgb(image):
+    """Match the browser canvas's white background for alpha/palette images."""
+    from PIL import Image
+
+    if 'A' in image.getbands() or 'transparency' in image.info:
+        rgba = image.convert('RGBA')
+        background = Image.new('RGBA', rgba.size, 'white')
+        return Image.alpha_composite(background, rgba).convert('RGB')
+    return image.convert('RGB')
 
 
 def product_image_bytes(image, storage, asset_root=None):
@@ -74,24 +111,32 @@ def read_only_catalog_storage(root):
 
 
 def _catalog_pil_image(content):
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps, UnidentifiedImageError
     import io
 
     if not content:
         return None
-    if b'<svg' in content[:8192].lower():
+    try:
+        original = Image.open(io.BytesIO(content))
+    except UnidentifiedImageError:
+        # Raster metadata can contain SVG snippets. Only a real SVG root may
+        # enter CairoSVG; the XML parser does not resolve external entities.
+        root = ElementTree.fromstring(content)
+        if root.tag not in ('svg', '{http://www.w3.org/2000/svg}svg'):
+            raise ValueError('商品图片不是有效的栅格图片或 SVG')
         try:
             import cairosvg
         except ImportError as error:
             raise RuntimeError('SVG商品图特征提取需要安装 CairoSVG 可选依赖') from error
         content = cairosvg.svg2png(bytestring=content, output_width=512)
-    with Image.open(io.BytesIO(content)) as original:
+        original = Image.open(io.BytesIO(content))
+    with original:
         if original.width < 1 or original.height < 1:
             return None
         image = ImageOps.exif_transpose(original)
         if image.width * image.height > 32_000_000:
             image.thumbnail((1280, 1280))
-        return image.convert('RGB')
+        return white_background_rgb(image)
 
 
 def image_features(image):
@@ -193,7 +238,8 @@ class VisualSearch:
 
     @property
     def enabled(self):
-        return self._read_manifest() is not None
+        with self._lock:
+            return self._read_manifest() is not None
 
     def _read_manifest(self):
         try:
@@ -216,6 +262,10 @@ class VisualSearch:
                         or (item.get('features') is not None and not _valid_features(item['features']))):
                     self._manifest = None
                     self._manifest_stamp = stamp
+                    return None
+                retry_after = item.get('retry_after', 0)
+                if (type(retry_after) not in (int, float)
+                        or not math.isfinite(retry_after) or retry_after < 0):
                     return None
             self._manifest = value
             self._manifest_stamp = stamp
@@ -249,30 +299,59 @@ class VisualSearch:
             'SELECT revision FROM catalog_cache_state WHERE id=1')).fetchone()
         revision = int(revision_row['revision']) if revision_row else 0
         rows = None
-        with self._lock:
-            current = self._read_manifest()
-            needs_sync = current is None or int(current.get('revision', -1)) != revision
+        needs_sync = await self._backend_call(self._needs_sync, revision)
         if needs_sync:
             rows = (await connection.execute(
                 'SELECT p.id,p.image FROM products p JOIN stores s ON s.id=p.store_id '
                 'WHERE p.is_active=1 AND p.stock>0 AND s.is_active=1 ORDER BY p.id')).fetchall()
-        return await self._backend_call(self._search, image_bytes, revision, rows, storage)
+        filters = ['p.is_active=1', 'p.stock>0', 's.is_active=1']
+        arguments = []
+        if category:
+            filters.append('p.category=?')
+            arguments.append(category)
+        if store_id is not None:
+            filters.append('p.store_id=?')
+            arguments.append(store_id)
+        eligible = (await connection.execute(
+            'SELECT p.id FROM products p JOIN stores s ON s.id=p.store_id WHERE '
+            + ' AND '.join(filters), arguments)).fetchall()
+        eligible_ids = {int(row['id']) for row in eligible}
+        return await self._backend_call(
+            self._search, image_bytes, revision, rows, storage, eligible_ids)
+
+    def _needs_sync(self, revision):
+        # This method runs in a worker: never wait for a threading lock on the
+        # ASGI event loop while another request computes features.
+        with self._lock:
+            current = self._read_manifest()
+            return (current is None or int(current['revision']) != revision
+                    or self._missing_features_due(current))
+
+    @staticmethod
+    def _missing_features_due(manifest):
+        now = time.time()
+        return any(item.get('features') is None and item.get('retry_after', 0) <= now
+                   for item in manifest['items'].values())
 
     @staticmethod
     async def _backend_call(function, *arguments):
         try:
-            return await asyncio.to_thread(function, *arguments)
+            return await await_image_operation(asyncio.to_thread(function, *arguments))
         except MallError:
             raise
         except Exception as error:
             LOGGER.exception('无模型图片搜索失败')
             raise MallError(503, '图片相似搜索暂时不可用，请检查商品图片或重建索引') from error
 
-    def _search(self, image_bytes, revision, rows, storage):
+    def _search(self, image_bytes, revision, rows, storage, eligible_ids=None):
         with self._lock:
             with self._file_lock():
                 self._refresh_index_locked()
-                if int(self._manifest.get('revision', -1)) < revision:
+                manifest_revision = int(self._manifest.get('revision', -1))
+                catalog_changed = manifest_revision < revision
+                retry_missing = (manifest_revision == revision and rows is not None
+                                 and self._missing_features_due(self._manifest))
+                if catalog_changed or retry_missing:
                     if rows is None:
                         raise MallError(503, '商品目录刚刚发生变化，请重试图片搜索')
                     self._sync_catalog(rows, revision, storage)
@@ -282,6 +361,8 @@ class VisualSearch:
             query_features = image_features(query)
             ranked = []
             for product_id, item in self._manifest['items'].items():
+                if eligible_ids is not None and int(product_id) not in eligible_ids:
+                    continue
                 features = item.get('features')
                 if features is not None:
                     ranked.append((feature_distance(query_features, features), int(product_id)))
@@ -291,61 +372,67 @@ class VisualSearch:
     def _sync_catalog(self, rows, revision, storage):
         catalog = {str(int(row['id'])): str(row['image']) for row in rows}
         old_items = self._manifest['items']
+        catalog_changed = int(self._manifest['revision']) != int(revision)
+        now = time.time()
         items = {}
         for product_id, image_key in catalog.items():
             old = old_items.get(product_id)
-            if old and old.get('image') == image_key:
+            if (old and old.get('image') == image_key
+                    and (old.get('features') is not None
+                         or (not catalog_changed and old.get('retry_after', 0) > now))):
                 items[product_id] = old
                 continue
+            items[product_id] = self._catalog_item(image_key, storage, now)
+        self._persist({'version': MANIFEST_VERSION, 'algorithm': ALGORITHM,
+                       'revision': int(revision), 'items': items})
+
+    @staticmethod
+    def _catalog_item(image_key, storage, now):
+        features = None
+        try:
             content = product_image_bytes(image_key, storage)
-            features = None
             if content is not None:
-                try:
-                    image = _catalog_pil_image(content)
-                    if image is not None:
-                        features = image_features(image)
-                except Exception:
-                    LOGGER.warning('商品图片特征生成失败，商品图片键=%s', image_key, exc_info=True)
-            items[product_id] = {'image': image_key, 'features': features}
-        self._manifest = {'version': MANIFEST_VERSION, 'algorithm': ALGORITHM,
-                          'revision': int(revision), 'items': items}
-        self._persist()
+                image = _catalog_pil_image(content)
+                if image is not None:
+                    features = image_features(image)
+        except Exception:
+            LOGGER.warning('商品图片特征生成失败，商品图片键=%s', image_key, exc_info=True)
+        item = {'image': image_key, 'features': features}
+        if features is None:
+            # Persist the cooldown so separate worker processes share retries.
+            item['retry_after'] = now + MISSING_IMAGE_RETRY_SECONDS
+        return item
 
     def rebuild_index(self, rows, revision, storage):
         """Build a fresh model-free feature index for the management command."""
         catalog = {str(int(row['id'])): str(row['image']) for row in rows}
         items = {}
         indexed = 0
+        now = time.time()
         for product_id, image_key in catalog.items():
-            content = product_image_bytes(image_key, storage)
-            features = None
-            if content is not None:
-                try:
-                    image = _catalog_pil_image(content)
-                    if image is not None:
-                        features = image_features(image)
-                        indexed += 1
-                except Exception:
-                    LOGGER.warning('商品图片特征生成失败，商品图片键=%s', image_key, exc_info=True)
-            items[product_id] = {'image': image_key, 'features': features}
+            items[product_id] = self._catalog_item(image_key, storage, now)
+            indexed += items[product_id]['features'] is not None
         if not indexed:
             raise RuntimeError('没有可用商品图片，无法构建图片搜索索引')
         with self._lock, self._file_lock():
-            self._manifest = {'version': MANIFEST_VERSION, 'algorithm': ALGORITHM,
-                              'revision': int(revision), 'items': items}
-            self._persist()
+            self._persist({'version': MANIFEST_VERSION, 'algorithm': ALGORITHM,
+                           'revision': int(revision), 'items': items})
         return indexed
 
-    def _persist(self):
+    def _persist(self, manifest):
         self.index_path.mkdir(parents=True, exist_ok=True)
         temporary = self.index_path / f'manifest-{uuid.uuid4().hex}.tmp'
         target = self.index_path / 'manifest.json'
-        with temporary.open('w', encoding='utf-8') as output:
-            json.dump(self._manifest, output, ensure_ascii=False, separators=(',', ':'))
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, target)
+        try:
+            with temporary.open('w', encoding='utf-8') as output:
+                json.dump(manifest, output, ensure_ascii=False, separators=(',', ':'))
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
         stat = target.stat()
+        self._manifest = manifest
         self._manifest_stamp = (stat.st_mtime_ns, stat.st_size)
 
     def close(self):

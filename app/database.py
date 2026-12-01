@@ -30,6 +30,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS credentials (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+    provider TEXT NOT NULL CHECK(provider IN ('phone','wechat')),
+    identifier TEXT NOT NULL, verified_at INTEGER NOT NULL,
+    UNIQUE(provider,identifier)
+);
+CREATE INDEX IF NOT EXISTS credentials_user ON credentials(user_id);
 CREATE TABLE IF NOT EXISTS login_captchas (
     id TEXT PRIMARY KEY, code TEXT NOT NULL, expires_at INTEGER NOT NULL
 );
@@ -138,6 +145,11 @@ CREATE INDEX IF NOT EXISTS comment_product ON comments(product_id,is_visible,id)
 
 # Additive migrations preserve existing accounts, carts, orders, and inventory.
 MIGRATIONS = {
+    'sessions': {
+        'kind': "TEXT NOT NULL DEFAULT 'legacy'",
+        'refresh_hash': "TEXT NOT NULL DEFAULT ''",
+        'client': "TEXT NOT NULL DEFAULT ''",
+    },
     'users': {
         'role': "TEXT NOT NULL DEFAULT 'customer' CHECK(role IN ('customer','admin'))",
         'is_active': 'INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1))',

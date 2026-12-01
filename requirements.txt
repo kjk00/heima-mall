@@ -6,6 +6,7 @@ PyMySQL[rsa]>=1.1,<2.0
 SQLAlchemy[asyncio]>=2.0.40,<3.0
 aiomysql>=0.2,<1.0
 Pillow>=11.0,<13.0
+PyJWT>=2.10,<3.0
 elasticsearch>=8.19,<9.0
 aiohttp>=3.9,<4.0
 aio-pika>=9.0,<11.0

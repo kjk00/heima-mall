@@ -64,7 +64,7 @@ class MySQLIntegrationTests(unittest.TestCase):
                 token = secrets.token_urlsafe(32)
                 connection.execute('INSERT INTO users(id,name,phone,password_hash) VALUES (?,?,?,?)',
                     (user_id, '测试', f'139{user_id:08d}', password))
-                connection.execute('INSERT INTO sessions VALUES (?,?,?)', (token_hash(token),user_id,int(time.time())+3600))
+                connection.execute('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (?,?,?)', (token_hash(token),user_id,int(time.time())+3600))
                 connection.execute('INSERT INTO cart_items VALUES (?,?,?)', (user_id,1,1))
                 client = Client(self.app)
                 client.cookies['heima_session'] = token

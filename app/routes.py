@@ -67,6 +67,12 @@ def feature(method, path, operation, summary, model=None, public=False, staff=Fa
                  model, not public and not staff, admin=staff, module='features')
 
 ROUTES += [
+    Route('GET','/api/auth/options','auth_options','可用登录方式','用户',module='auth_mvp'),
+    Route('POST','/api/auth/sms/send','sms_send','发送登录短信验证码','用户',schemas.SmsSendInput,module='auth_mvp'),
+    Route('POST','/api/auth/sms/login','sms_login','短信验证码登录或注册','用户',schemas.SmsLoginInput,module='auth_mvp'),
+    Route('POST','/api/auth/wechat/start','wechat_start','发起微信网站扫码登录','用户',module='auth_mvp'),
+    Route('POST','/api/auth/wechat/login','wechat_login','交换微信授权码并登录','用户',schemas.WechatLoginInput,module='auth_mvp'),
+    Route('POST','/api/auth/refresh','refresh_tokens','轮换双令牌并续期','用户',module='auth_mvp'),
     Route('GET','/api/stores','stores','店铺列表','店铺',module='shops'),
     Route('GET','/api/stores/{store_id}','store','店铺详情','店铺',module='shops'),
     Route('GET','/api/search/suggestions','search_suggestions','最近浏览与热门商品店铺推荐','搜索',module='shops'),
@@ -160,8 +166,8 @@ def openapi_document():
             parameters.extend([{'name': 'page', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'default': 1}},
                                {'name': 'page_size', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 50, 'default': 12 if route.operation == 'products' else 10}}])
         if route.module:
-            from app import features, shops, photo_search
-            module = {'shops': shops, 'features': features, 'photo_search': photo_search}[route.module]
+            from app import features, shops, photo_search, auth_mvp
+            module = {'shops': shops, 'features': features, 'photo_search': photo_search, 'auth_mvp': auth_mvp}[route.module]
             handler_parameters=inspect.signature(getattr(module,route.operation)).parameters
             for key in ('page','page_size'):
                 if key in handler_parameters:

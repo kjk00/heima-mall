@@ -7,6 +7,7 @@ import base64
 import hashlib
 import importlib.util
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -274,6 +275,72 @@ class VisualPhotoContract:
         self.assertIn('detail', body)
         self.assertNotIn('index-secret', str(body))
         self.assertNotIn('Traceback', str(body))
+        self.assertEqual(self.service.in_flight, 0)
+        self.assertEqual(self.ids(self.search())[0], 1)
+
+    def test_v20_incompatible_and_malformed_manifest_entries_disable_search(self):
+        manifest = self.visual.index_path / 'manifest.json'
+        original = manifest.read_text(encoding='utf-8')
+        for label, mutate in (
+                ('old schema', lambda value: value.update(version=1)),
+                ('wrong algorithm', lambda value: value.update(algorithm='unknown')),
+                ('boolean version', lambda value: value.update(version=True)),
+                ('negative revision', lambda value: value.update(revision=-1)),
+                ('invalid product id', lambda value: value['items'].update(invalid={})),
+                ('invalid feature shape', lambda value: value['items']['1']['features'].update(edges=[]))):
+            with self.subTest(label=label):
+                value = json.loads(original)
+                mutate(value)
+                manifest.write_text(json.dumps(value), encoding='utf-8')
+                self.assertEqual(self.request('GET', PHOTO_PATH + '/status'),
+                                 (200, {'enabled': False, 'mode': 'disabled'}))
+        manifest.write_text(original, encoding='utf-8')
+        self.assertEqual(self.ids(self.search())[0], 1)
+
+    def test_v21_restored_manifest_recovers_without_restarting_application(self):
+        manifest = self.visual.index_path / 'manifest.json'
+        original = manifest.read_bytes()
+        manifest.write_bytes(b'{broken json')
+        self.assertEqual(self.query()[0], 503)
+        manifest.write_bytes(original)
+        self.assertEqual(self.request('GET', PHOTO_PATH + '/status'),
+                         (200, {'enabled': True, 'mode': 'visual'}))
+        self.assertEqual(self.ids(self.search())[0], 1)
+
+    def test_v22_failed_rebuild_keeps_last_working_index(self):
+        manifest = self.visual.index_path / 'manifest.json'
+        original = manifest.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, '没有可用商品图片'):
+            self.visual.rebuild_index(
+                [{'id': 1, 'image': '/media/' + '0' * 64 + '.png'}],
+                999999, self.application.state.storage)
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual(self.ids(self.search())[0], 1)
+
+    def test_v23_missing_catalog_image_does_not_block_other_products(self):
+        self.change_catalog('UPDATE products SET image=?,version=version+1 WHERE id=2',
+                            ('/media/' + '0' * 64 + '.png',))
+        body = self.search()
+        self.assertEqual(self.ids(body)[0], 1)
+        self.assertEqual(set(self.ids(body)), {1, 3})
+
+    def test_v24_corrupt_catalog_image_does_not_block_other_products(self):
+        corrupt_key = self.store_image(b'not-a-real-product-image')
+        self.change_catalog('UPDATE products SET image=?,version=version+1 WHERE id=2',
+                            (corrupt_key,))
+        with self.assertLogs('app.visual_search', level='WARNING'):
+            body = self.search()
+        self.assertEqual(self.ids(body)[0], 1)
+        self.assertEqual(set(self.ids(body)), {1, 3})
+
+    def test_v25_oversized_and_animated_image_queries_are_rejected(self):
+        self.assertEqual(self.query(b'x' * (2 * 1024 * 1024 + 1))[0], 413)
+        image = Image.new('RGB', (32, 32), RED)
+        second = Image.new('RGB', (32, 32), BLUE)
+        output = io.BytesIO()
+        image.save(output, format='PNG', save_all=True, append_images=[second],
+                   duration=100, loop=0)
+        self.assertEqual(self.query(output.getvalue())[0], 422)
         self.assertEqual(self.service.in_flight, 0)
         self.assertEqual(self.ids(self.search())[0], 1)
 

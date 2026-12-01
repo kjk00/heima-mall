@@ -42,9 +42,13 @@ async def consume_captcha(connection, payload):
         raise HTTPException(400, '验证码不正确或已过期，请点击图片刷新后重试')
 
 async def current_user(request, connection):
+    from app.auth_mvp import jwt_user
+    jwt_identity = await jwt_user(request, connection)
+    if jwt_identity is not None:
+        return jwt_identity
     token = request.cookies.get(COOKIE)
     if token:
-        user = (await connection.execute('SELECT u.id,u.name,u.phone,u.role,u.is_active,u.notify_support,u.store_id,u.is_super_admin FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?', (token_hash(token), int(time.time())))).fetchone()
+        user = (await connection.execute("SELECT u.id,u.name,u.phone,u.role,u.is_active,u.notify_support,u.store_id,u.is_super_admin FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.kind='legacy' AND s.expires_at>?", (token_hash(token), int(time.time())))).fetchone()
         if user:
             if not user['is_active']:
                 raise HTTPException(403, '账号已停用，请联系管理员')
@@ -52,6 +56,8 @@ async def current_user(request, connection):
     raise HTTPException(401, '请先登录，再继续操作')
 
 def session_cookie(response, token):
+    from app.auth_mvp import clear_tokens
+    clear_tokens(response)
     response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True, secure=os.getenv('COOKIE_SECURE') == '1', samesite='lax', path='/')
 
 async def cart_data(connection, user_id, store_id=None):
@@ -184,9 +190,11 @@ def me(user):
     return user
 
 async def logout(request, response, connection):
+    from app.auth_mvp import revoke_session
+    await revoke_session(request, response, connection)
     token = request.cookies.get(COOKIE)
     if token:
-        (await connection.execute('DELETE FROM sessions WHERE token_hash=?', (token_hash(token),)))
+        (await connection.execute("DELETE FROM sessions WHERE token_hash=? AND kind='legacy'", (token_hash(token),)))
     response.delete_cookie(COOKIE, path='/')
     return {'message': '已退出登录'}
 

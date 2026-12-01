@@ -56,9 +56,25 @@ CREATE TABLE IF NOT EXISTS `sessions` (
     `token_hash` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     `user_id` BIGINT NOT NULL,
     `expires_at` BIGINT NOT NULL,
+    `kind` VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'legacy',
+    `refresh_hash` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    `client` VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
     PRIMARY KEY (`token_hash`),
     KEY `sessions_user` (`user_id`),
     FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS `credentials` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `user_id` BIGINT NOT NULL,
+    `provider` VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `identifier` VARCHAR(200) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `verified_at` BIGINT NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `credentials_identity` (`provider`,`identifier`),
+    KEY `credentials_user` (`user_id`),
+    FOREIGN KEY (`user_id`) REFERENCES `users` (`id`),
+    CHECK (`provider` IN ('phone','wechat'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS `login_captchas` (
