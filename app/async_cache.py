@@ -1,13 +1,19 @@
 """Awaitable Redis catalog caching with bounded stampede waits and failover."""
 import asyncio
+from collections import OrderedDict
+from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
 import os
 import random
 import secrets
+import sqlite3
 import time
 from app.cache import CacheUnavailable
+from app.errors import MallError
+from sqlalchemy.exc import SQLAlchemyError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -56,6 +62,16 @@ class AsyncCatalogCache:
         self.namespace = 'heima:catalog:' + hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:32]
         self.locks = [asyncio.Lock() for _ in range(128)]
         self.disabled_until = 0
+        self.read_limit = int(os.getenv('CATALOG_READ_CONCURRENCY', '8'))
+        self.read_wait = float(os.getenv('CATALOG_READ_QUEUE_SECONDS', '0.2'))
+        self.snapshot_ttl = float(os.getenv('CATALOG_SNAPSHOT_SECONDS', '300'))
+        if not 1 <= self.read_limit <= 64 or not 0 < self.read_wait <= 5 or not 0 <= self.snapshot_ttl <= 3600:
+            raise ValueError('商品浏览兜底配置无效')
+        self.read_limit = min(self.read_limit, max(1, int(os.getenv('DB_POOL_SIZE', '32')) - 2))
+        self.admission = asyncio.Semaphore(self.read_limit)
+        self.snapshots = OrderedDict()
+        self.snapshot_bytes = 0
+        self.stats = {'snapshot_reads': 0, 'read_rejected': 0, 'database_failures': 0}
 
     @classmethod
     def from_environment(cls, path):
@@ -80,7 +96,82 @@ class AsyncCatalogCache:
             pass
         return None
 
-    async def read(self, connection, operation, arguments, loader):
+    def _snapshot_key(self, operation, arguments):
+        # Explicitly public operations only. Never retain auth, carts, or orders.
+        return hashlib.sha256(json.dumps([operation, arguments], sort_keys=True,
+            ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+    def _remember(self, key, value):
+        if not self.snapshot_ttl:
+            return
+        raw = json.dumps(value, ensure_ascii=False).encode()
+        if len(raw) > 1024 * 1024:
+            return
+        old = self.snapshots.pop(key, None)
+        if old:
+            self.snapshot_bytes -= old[3]
+        self.snapshots[key] = (time.monotonic(), datetime.now(timezone.utc).isoformat(),
+                               deepcopy(value), len(raw))
+        self.snapshot_bytes += len(raw)
+        while len(self.snapshots) > 128 or self.snapshot_bytes > 16 * 1024 * 1024:
+            _, removed = self.snapshots.popitem(last=False)
+            self.snapshot_bytes -= removed[3]
+
+    def _fallback(self, key, reason, on_degraded):
+        saved = self.snapshots.get(key)
+        if not saved or time.monotonic() - saved[0] > self.snapshot_ttl:
+            raise MallError(503, '商品服务暂时不可用，请稍后重试')
+        metadata = dict(read_only=True, snapshot_at=saved[1], reason=reason)
+        value = deepcopy(saved[2])
+        if isinstance(value, dict):
+            value['_fallback'] = metadata
+            for item in value.get('items', [value]):
+                if isinstance(item, dict) and 'stock' in item:
+                    item.update(stock=0, read_only=True)
+        if on_degraded:
+            on_degraded(metadata)
+        self.stats['snapshot_reads'] += 1
+        return value
+
+    async def read(self, connection, operation, arguments, loader, *, on_degraded=None):
+        if operation not in self.OPERATIONS:
+            return await loader()
+        # Store(s) may contain optional personalization; snapshot only known
+        # anonymous product/category payloads, with exact query separation.
+        key = self._snapshot_key(operation, arguments) if operation in {'categories', 'products', 'product'} else None
+        acquired = False
+        try:
+            try:
+                async with asyncio.timeout(self.read_wait):
+                    await self.admission.acquire()
+                acquired = True
+            except TimeoutError:
+                self.stats['read_rejected'] += 1
+                if key is not None:
+                    return self._fallback(key, 'catalog_busy', on_degraded)
+                raise MallError(503, '商品查询繁忙，请稍后重试')
+            try:
+                value = await self._read(connection, operation, arguments, loader)
+            except (sqlite3.OperationalError, SQLAlchemyError, TimeoutError):
+                self.stats['database_failures'] += 1
+                if key is not None:
+                    return self._fallback(key, 'database_unavailable', on_degraded)
+                raise
+            except MallError:
+                # A confirmed 404/removal must not later be resurrected from a snapshot.
+                if key is not None:
+                    removed = self.snapshots.pop(key, None)
+                    if removed:
+                        self.snapshot_bytes -= removed[3]
+                raise
+            if key is not None:
+                self._remember(key, value)
+            return value
+        finally:
+            if acquired:
+                self.admission.release()
+
+    async def _read(self, connection, operation, arguments, loader):
         if operation not in self.OPERATIONS or self.backend is None or time.monotonic() < self.disabled_until:
             return await loader()
         state = (await connection.execute('SELECT generation,revision FROM catalog_cache_state WHERE id=1')).fetchone()

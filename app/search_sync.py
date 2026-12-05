@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import secrets
 import time
 from contextlib import contextmanager, suppress
@@ -89,17 +90,21 @@ async def consume_once(message, database, es, alias):
     await bulk_apply(es, alias, documents, deletes)
 
 
-async def consumer_loop(queue, database, es, alias):
+async def consumer_loop(queue, database, es, alias, health=None):
     async with queue.iterator() as messages:
         async for message in messages:
             try:
                 await consume_once(message, database, es, alias)
             except Exception:
+                if health is not None:
+                    health.failure('search_consumer')
                 LOGGER.warning('商品同步消费失败，消息将重新入队')
                 await asyncio.sleep(1)
                 await message.nack(requeue=True)
             else:
                 await message.ack()
+                if health is not None:
+                    health.success('search_consumer')
 
 
 async def iter_product_documents(database, batch=BULK_BATCH):
@@ -170,7 +175,7 @@ async def reconcile_once(database, es, alias):
     return False
 
 
-async def run_search_sync(database, should_stop=lambda: False):
+async def run_search_sync(database, should_stop=lambda: False, health=None):
     """Long-running worker; safe to cancel. Retries setup while ES/MQ are down."""
     import aio_pika
     from elasticsearch import AsyncElasticsearch
@@ -178,29 +183,40 @@ async def run_search_sync(database, should_stop=lambda: False):
     broker = os.environ['RABBITMQ_URL'].strip()
     alias, queue_name = index_alias(database.path), sync_queue(database.path)
     interval, reconcile_interval = settings()
+    retry_delay = interval
     while not should_stop():
         es = AsyncElasticsearch(url, request_timeout=30, max_retries=1, retry_on_timeout=True)
         connection = None
         try:
-            connection = await aio_pika.connect_robust(broker)
+            connection = await aio_pika.connect_robust(broker, timeout=5)
             channel = await connection.channel(publisher_confirms=True)
             queue = await channel.declare_queue(queue_name, durable=True)
             await reconcile_once(database, es, alias)
-            consumer = asyncio.create_task(consumer_loop(queue, database, es, alias))
+            retry_delay = interval
+            if health is not None:
+                health.success('search_consumer')
+            consumer = asyncio.create_task(consumer_loop(queue, database, es, alias, health=health))
             last_reconcile = time.monotonic()
             try:
                 while not should_stop():
                     if consumer.done():
                         consumer.result()
                     try:
-                        await relay_once(database, channel, queue_name)
+                        relayed = await relay_once(database, channel, queue_name)
                         if time.monotonic() - last_reconcile >= reconcile_interval:
                             await reconcile_once(database, es, alias)
                             last_reconcile = time.monotonic()
+                        if health is not None:
+                            health.success('search_sync', relayed=relayed)
+                            # An idle consumer is healthy; preserve actual consume failures.
+                            if not health.workers['search_consumer']['consecutive_failures']:
+                                health.success('search_consumer')
                     except asyncio.CancelledError:
                         raise
                     except Exception:
-                        LOGGER.warning('商品同步中继暂时失败，将在下一轮重试', exc_info=True)
+                        if health is not None:
+                            health.failure('search_sync')
+                        LOGGER.warning('商品同步中继暂时失败，将在下一轮重试')
                     await asyncio.sleep(interval)
             finally:
                 consumer.cancel()
@@ -212,8 +228,12 @@ async def run_search_sync(database, should_stop=lambda: False):
         except asyncio.CancelledError:
             raise
         except Exception:
-            LOGGER.warning('Elasticsearch/RabbitMQ连接失败，%s秒后重试', interval, exc_info=True)
-            await asyncio.sleep(interval)
+            if health is not None:
+                health.failure('search_sync')
+            delay = min(60, retry_delay * random.uniform(0.8, 1.2))
+            LOGGER.warning('Elasticsearch/RabbitMQ连接失败，稍后重试')
+            await asyncio.sleep(delay)
+            retry_delay = min(60, retry_delay * 2)
         finally:
             if connection is not None:
                 with suppress(Exception, TimeoutError):

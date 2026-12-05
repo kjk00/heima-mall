@@ -16,6 +16,25 @@ SESSION_ADDITIONS = {
     'refresh_hash': "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
     'client': "VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
 }
+SYSTEM_SETTINGS_COLUMNS_SQL = (
+    'SELECT COLUMN_NAME AS column_name,DATA_TYPE AS data_type,'
+    'CHARACTER_MAXIMUM_LENGTH AS maximum_length FROM information_schema.COLUMNS '
+    'WHERE TABLE_SCHEMA=? AND TABLE_NAME=?')
+
+
+def system_settings_migrations(rows):
+    """Share the idempotent settings upgrade between sync/async startup."""
+    columns = {row['column_name']: row for row in rows}
+    statements = []
+    if 'language' not in columns:
+        statements.append("ALTER TABLE system_settings ADD COLUMN language VARCHAR(10) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'zh-CN'")
+    if 'updated_by' not in columns:
+        statements.append('ALTER TABLE system_settings ADD COLUMN updated_by BIGINT NOT NULL DEFAULT 0')
+    timestamp = columns.get('updated_at')
+    if (timestamp and timestamp['data_type'].lower() == 'varchar'
+            and timestamp['maximum_length'] < 32):
+        statements.append('ALTER TABLE system_settings MODIFY COLUMN updated_at VARCHAR(32) NOT NULL')
+    return statements
 
 
 def translate_sql(sql):
@@ -86,6 +105,11 @@ class Result:
 class MySQLConnection:
     def __init__(self, raw, driver):
         self.raw, self.driver = raw, driver
+
+    @property
+    def in_transaction(self):
+        from pymysql.constants.SERVER_STATUS import SERVER_STATUS_IN_TRANS
+        return bool(self.raw.server_status & SERVER_STATUS_IN_TRANS)
 
     def execute(self, sql, parameters=()):
         try:
@@ -167,6 +191,10 @@ class MySQLDatabase:
             for statement in statements:
                 if statement.strip():
                     connection.execute(statement)
+            settings_columns = connection.execute(SYSTEM_SETTINGS_COLUMNS_SQL,
+                                                   (self.name, 'system_settings')).fetchall()
+            for statement in system_settings_migrations(settings_columns):
+                connection.execute(statement)
             for column, ddl in SESSION_ADDITIONS.items():
                 if not connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
                                           (self.name, 'sessions', column)).fetchone():

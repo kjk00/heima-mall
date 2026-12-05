@@ -1,21 +1,26 @@
-from app import admin, logic, features, shops, photo_search, auth_mvp
+from app import admin, logic, photo_search, auth_mvp
+from app.modules import MODULES
 import asyncio
 import inspect
+import logging
 import re
 import os
 import secrets
 import sqlite3
 import threading
+import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, Query, Request, Response, Path as APIPath
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from app.async_database import AsyncDatabase as Database, AsyncConnection
 from app.async_cache import AsyncCatalogCache as CatalogCache
+from app.sessions import SessionStore
 from app.commerce import Commerce
 from app.order_expiration import expire_orders_once, run_order_expiration
 from app.config import load_environment
@@ -26,12 +31,14 @@ from app.routes import openapi_document, ROUTES, ORDER_ID_PATTERN, ORDER_ID_MAX_
 from app.request_guard import RequestGuard
 from app.request_client import request_scheme
 from app.search import SearchEngine, sync_enabled
+from app.resilience import RuntimeHealth, run_storage_recovery, run_runtime_monitor, monitor_settings, stop_workers
 from app.schemas import (AdminProductInput, AdminProductUpdateInput, CartInput, CheckoutInput,
                          ImageUploadInput, LoginInput, ProductStatusInput, QuantityInput,
                          RegisterInput, ShipmentInput, UserStatusInput)
 from app.security import hash_password
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 ROOT = Path(__file__).resolve().parent.parent
+LOGGER = logging.getLogger(__name__)
 COOKIE = 'heima_session'
 ProductId = Annotated[int, APIPath(ge=1, le=2**63 - 1)]
 UserId = Annotated[int, APIPath(ge=1, le=2**63 - 1)]
@@ -60,6 +67,7 @@ def admin_query(request: Request, operation: str):
 def create_app(database_path: str | Path | None=None):
     if database_path is None:
         load_environment()
+    monitor_thresholds = monitor_settings()
     database = Database(database_path)
     catalog_cache = CatalogCache.from_environment(database.path)
     search_engine = SearchEngine.from_environment(database.path)
@@ -69,31 +77,43 @@ def create_app(database_path: str | Path | None=None):
     if not 1 <= concurrency <= 4096 or not 0 < queue_wait <= 60:
         raise ValueError('请求并发或排队超时配置无效')
     admission = asyncio.Semaphore(concurrency)
+    readiness_admission = asyncio.Semaphore(1)
+    runtime_health = RuntimeHealth()
+    runtime_health.declare('order_expiration')
+    runtime_health.declare('search_sync', enabled=sync_enabled(), stale_after=120)
+    runtime_health.declare('search_consumer', enabled=sync_enabled(), stale_after=120)
+    runtime_health.declare('runtime_monitor', stale_after=90)
 
     @asynccontextmanager
     async def lifespan(application):
         expiration_task = None
         sync_task = None
+        media_task = None
+        monitor_task = None
         try:
             await database.initialize()
             await expire_orders_once(database)
-            expiration_task = asyncio.create_task(run_order_expiration(database))
+            runtime_health.success('order_expiration', expired=0)
+            expiration_task = asyncio.create_task(run_order_expiration(database, health=runtime_health))
             application.state.order_expiration_task = expiration_task
+            runtime_health.watch('order_expiration', expiration_task)
             if sync_enabled():
                 from app.search_sync import run_search_sync
-                sync_task = asyncio.create_task(run_search_sync(database))
+                sync_task = asyncio.create_task(run_search_sync(database, health=runtime_health))
+                runtime_health.watch('search_sync', sync_task)
+            if runtime_health.workers['media_recovery']['enabled']:
+                media_task = asyncio.create_task(run_storage_recovery(application.state.storage, runtime_health))
+                runtime_health.watch('media_recovery', media_task)
+            monitor_task = asyncio.create_task(run_runtime_monitor(database, runtime_health, thresholds=monitor_thresholds))
+            runtime_health.watch('runtime_monitor', monitor_task)
             yield
         finally:
-            if sync_task is not None:
-                sync_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await sync_task
-            if expiration_task is not None:
-                expiration_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await expiration_task
+            await stop_workers(monitor_task, media_task, sync_task, expiration_task)
             try:
-                (await catalog_cache.close())
+                try:
+                    await application.state.session_store.close()
+                finally:
+                    await catalog_cache.close()
             finally:
                 try:
                     if search_engine is not None:
@@ -109,9 +129,13 @@ def create_app(database_path: str | Path | None=None):
     application.state.database = database
     application.state.commerce = commerce
     application.state.catalog_cache = catalog_cache
+    application.state.session_store = SessionStore.from_environment(database.path, asynchronous=True)
     application.state.search_engine = search_engine
+    application.state.runtime_health = runtime_health
     application.state.media_root = database.path.parent / 'uploads'
     application.state.storage = ObjectStorage.from_environment(application.state.media_root)
+    runtime_health.declare('media_recovery', enabled=bool(application.state.storage.primary
+        or application.state.storage._primary_factory), stale_after=120)
     application.state.photo_search = photo_search.PhotoSearch.from_environment()
     application.state.auth_mvp = auth_mvp.AuthService()
     templates = Jinja2Templates(directory=ROOT / 'app' / 'templates')
@@ -128,7 +152,19 @@ def create_app(database_path: str | Path | None=None):
     @application.exception_handler(sqlite3.DatabaseError)
     async def database_error(request: Request, error):
         conflict = isinstance(error, (IntegrityError, sqlite3.IntegrityError))
+        if not conflict:
+            runtime_health.increment('database_errors')
+            LOGGER.warning('database_unavailable request_id=%s error_type=%s',
+                getattr(request.state, 'request_id', 'unavailable'), type(error).__name__)
         return JSONResponse({'detail':'数据发生冲突，请刷新后重试' if conflict else '数据库暂时繁忙，请稍后重试'},status_code=409 if conflict else 503)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError):
+        # Model-level errors can include the entire body in input, while custom
+        # validator messages/context can contain submitted passwords as well.
+        detail = [{'type': item['type'], 'loc': item['loc'],
+                   'msg': '请求字段类型、范围或内容不正确'} for item in error.errors()]
+        return JSONResponse({'detail': detail}, status_code=422)
 
     @application.get('/docs', include_in_schema=False)
     async def api_docs(request: Request):
@@ -136,7 +172,10 @@ def create_app(database_path: str | Path | None=None):
 
     @application.middleware('http')
     async def protect_requests(request: Request, call_next):
+        request.state.request_id = secrets.token_hex(12)
+        started = time.monotonic()
         def secure(response):
+            response.headers['X-Request-ID'] = request.state.request_id
             response.headers['X-Content-Type-Options'] = 'nosniff'
             response.headers['X-Frame-Options'] = 'DENY'
             response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
@@ -155,18 +194,29 @@ def create_app(database_path: str | Path | None=None):
             if not same_origin:
                 return secure(JSONResponse({'detail': '不允许跨站提交请求'}, status_code=403))
         acquired = False
-        if request.url.path.startswith('/api/'):
+        if request.url.path.startswith('/api/') and request.url.path != '/api/health':
             try:
                 async with asyncio.timeout(queue_wait):
                     await admission.acquire()
                 acquired = True
             except TimeoutError:
+                runtime_health.increment('admission_rejected')
                 return secure(JSONResponse({'detail':'请求过于繁忙，请稍后重试'},status_code=503,headers={'Retry-After':'1'}))
         try:
-            response = await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception as error:
+                runtime_health.increment('unexpected_errors')
+                LOGGER.error('request_failed request_id=%s error_type=%s',
+                    request.state.request_id, type(error).__name__)
+                response = JSONResponse({'detail': '服务暂时不可用，请稍后重试',
+                    'request_id': request.state.request_id}, status_code=500)
         finally:
             if acquired:
                 admission.release()
+        if response.status_code >= 500:
+            LOGGER.warning('request_unavailable request_id=%s status=%s duration_ms=%s',
+                request.state.request_id, response.status_code, round((time.monotonic()-started)*1000))
         return secure(response)
 
     @application.get('/', include_in_schema=False)
@@ -181,6 +231,16 @@ def create_app(database_path: str | Path | None=None):
     async def store_page(store_id: ProductId,request: Request):
         return templates.TemplateResponse(request=request,name='index.html')
 
+    @application.api_route('/admin/login', methods=['GET', 'HEAD'], include_in_schema=False)
+    @application.api_route('/admin/login/', methods=['GET', 'HEAD'], include_in_schema=False)
+    async def store_login_page(request: Request):
+        return templates.TemplateResponse(request=request, name='admin_login.html', context={'login_scope': 'store'})
+
+    @application.api_route('/admin/super-login', methods=['GET', 'HEAD'], include_in_schema=False)
+    @application.api_route('/admin/super-login/', methods=['GET', 'HEAD'], include_in_schema=False)
+    async def super_login_page(request: Request):
+        return templates.TemplateResponse(request=request, name='admin_login.html', context={'login_scope': 'super'})
+
     @application.get('/admin', include_in_schema=False)
     @application.get('/admin/', include_in_schema=False)
     async def admin_page(request: Request):
@@ -192,26 +252,51 @@ def create_app(database_path: str | Path | None=None):
         return Response(content=content, media_type=content_type,
                         headers={'Cache-Control': 'public, max-age=31536000, immutable'})
 
+    @application.get('/livez', include_in_schema=False)
+    async def live(response: Response):
+        response.headers['Cache-Control'] = 'no-store'
+        return {'status': 'ok'}
+
+    @application.get('/readyz', include_in_schema=False)
     @application.get('/api/health', tags=['系统'])
-    async def health(connection: Connection):
-        return (await logic.health(connection=connection))
+    async def health(response: Response):
+        response.headers['Cache-Control'] = 'no-store'
+        try:
+            async with asyncio.timeout(1.5):
+                async with readiness_admission:
+                    async with database.connection() as connection:
+                        return await logic.health(connection=connection)
+        except (SQLAlchemyError, sqlite3.DatabaseError, TimeoutError):
+            return JSONResponse({'status': 'unavailable'}, status_code=503,
+                headers={'Retry-After': '1', 'Cache-Control': 'no-store'})
+
+    @application.get('/api/admin/diagnostics', tags=['系统'])
+    async def diagnostics(request: Request, user: Admin, connection: Connection):
+        return await admin.admin_diagnostics(user, request, connection)
+
+    def snapshot_headers(response, metadata):
+        response.headers.update({'X-Catalog-Mode': 'snapshot',
+            'X-Snapshot-At': metadata['snapshot_at'], 'Warning': '110 - "Response is stale"'})
 
     @application.get('/api/categories', tags=['商品'])
-    async def categories(connection: Connection):
-        return (await catalog_cache.read(connection, 'categories', {}, lambda: logic.categories(connection=connection)))
+    async def categories(response: Response, connection: Connection):
+        return (await catalog_cache.read(connection, 'categories', {}, lambda: logic.categories(connection=connection),
+            on_degraded=lambda metadata: snapshot_headers(response, metadata)))
 
     @application.get('/api/products', tags=['商品'])
-    async def products(connection: Connection, q: str=Query('', max_length=100), category: str=Query('', max_length=30), sort: str=Query('recommended', pattern='^(recommended|newest|popular|price_asc|price_desc)$'), page: int=Query(1, ge=1, le=2147483647), page_size: int=Query(12, ge=1, le=50), on_sale: bool=False,store_id: int | None=Query(None,ge=1,le=2**63-1)):
+    async def products(response: Response, connection: Connection, q: str=Query('', max_length=100), category: str=Query('', max_length=30), sort: str=Query('recommended', pattern='^(recommended|newest|popular|price_asc|price_desc)$'), page: int=Query(1, ge=1, le=2147483647), page_size: int=Query(12, ge=1, le=50), on_sale: bool=False,store_id: int | None=Query(None,ge=1,le=2**63-1)):
         arguments = dict(q=q, category=category, sort=sort, page=page, page_size=page_size, on_sale=on_sale, store_id=store_id)
-        return (await catalog_cache.read(connection, 'products', arguments, lambda: logic.products(connection=connection, search=search_engine, **arguments)))
+        return (await catalog_cache.read(connection, 'products', arguments, lambda: logic.products(connection=connection, search=search_engine, **arguments),
+            on_degraded=lambda metadata: snapshot_headers(response, metadata)))
 
     @application.get('/api/products/{product_id}', tags=['商品'])
-    async def product(product_id: ProductId, connection: Connection):
-        return (await catalog_cache.read(connection, 'product', {'product_id': product_id}, lambda: logic.product(product_id=product_id, connection=connection)))
+    async def product(product_id: ProductId, response: Response, connection: Connection):
+        return (await catalog_cache.read(connection, 'product', {'product_id': product_id}, lambda: logic.product(product_id=product_id, connection=connection),
+            on_degraded=lambda metadata: snapshot_headers(response, metadata)))
 
     @application.post('/api/auth/register', status_code=201, tags=['用户'])
-    async def register(payload: RegisterInput, response: Response, connection: Connection):
-        return (await logic.register(payload=payload, response=response, connection=connection))
+    async def register(payload: RegisterInput, response: Response, request: Request, connection: Connection):
+        return (await logic.register(payload=payload, response=response, connection=connection, request=request))
 
     @application.get('/api/auth/captcha', tags=['用户'])
     async def login_captcha(request: Request, connection: Connection):
@@ -257,6 +342,11 @@ def create_app(database_path: str | Path | None=None):
     async def order(order_id: OrderId, user: User, connection: Connection):
         return (await logic.order(order_id=order_id, user=user, connection=connection))
 
+    @application.get('/api/orders/by-idempotency/{key}', tags=['订单'])
+    async def order_by_idempotency(user: User, connection: Connection,
+            key: str=APIPath(min_length=16, max_length=80, pattern='^[a-zA-Z0-9_-]+$')):
+        return await logic.order_by_idempotency(key, user, connection)
+
     @application.post('/api/orders/{order_id}/pay', tags=['订单'])
     async def pay(order_id: OrderId, user: User, connection: Connection):
         return (await commerce.pay(order_id=order_id, user=user, connection=connection))
@@ -277,13 +367,21 @@ def create_app(database_path: str | Path | None=None):
     async def admin_login(payload: LoginInput, response: Response, request: Request, connection: Connection):
         return (await admin.admin_login(payload, response, request, connection))
 
+    @application.post('/api/admin/auth/store-login', tags=['后台登录'])
+    async def admin_store_login(payload: LoginInput, response: Response, request: Request, connection: Connection):
+        return await admin.admin_store_login(payload, response, request, connection)
+
+    @application.post('/api/admin/auth/super-login', tags=['后台登录'])
+    async def admin_super_login(payload: LoginInput, response: Response, request: Request, connection: Connection):
+        return await admin.admin_super_login(payload, response, request, connection)
+
     @application.get('/api/admin/auth/me', tags=['后台登录'])
     async def admin_me(user: Admin):
         return admin.admin_me(user)
 
     @application.get('/api/admin/dashboard', tags=['后台管理'])
-    async def admin_dashboard(user: Admin, connection: Connection):
-        return (await admin.admin_dashboard(user, connection))
+    async def admin_dashboard(user: Admin, connection: Connection, timezone_name: str = Query('Asia/Shanghai', min_length=1, max_length=64)):
+        return (await admin.admin_dashboard(user, connection, timezone_name=timezone_name))
 
     @application.get('/api/admin/options', tags=['后台管理'])
     async def admin_options(user: Admin, connection: Connection):
@@ -337,7 +435,7 @@ def create_app(database_path: str | Path | None=None):
     async def admin_user_status(user_id: UserId, payload: UserStatusInput, user: Admin, connection: Connection):
         return (await admin.admin_user_status(user_id, payload, user, connection))
     def feature_endpoint(route):
-        handler=getattr({'shops': shops, 'features': features, 'photo_search': photo_search, 'auth_mvp': auth_mvp}[route.module],route.operation)
+        handler=getattr(MODULES[route.module],route.operation)
         path_names=set(re.findall(r'\{(\w+)\}',route.path))
         async def endpoint(**arguments):
             if route.operation in CatalogCache.OPERATIONS:
@@ -365,6 +463,9 @@ def create_app(database_path: str | Path | None=None):
             elif name=='store_id':
                 annotation=int | None if param.default is None else int
                 default=Query(param.default,ge=1,le=2**63-1)
+            elif name in {'stock_threshold','order_min_total'}:
+                annotation=int
+                default=Query(param.default,ge=0,le=1_000_000 if name=='stock_threshold' else 100_000_000)
             else:
                 annotation=int
                 default=Query(param.default,ge=0 if name in {'after_id','before_id'} else 1,le=50 if name=='page_size' else 2**63-1)

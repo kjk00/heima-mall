@@ -6,6 +6,7 @@ import os
 import sys
 import json
 import random
+import secrets
 from datetime import datetime, timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,6 +22,7 @@ load_environment()
 
 
 from app.mysql import MySQLDatabase
+from app.security import hash_password
 from app.cache import CatalogCache
 
 def main():
@@ -80,7 +82,7 @@ def main():
             users.append({
                 'phone': phone,
                 'name': f'用户{i+1}',
-                'password_hash': 'hash_for_test',  # In real app, this would be hashed
+                'password_hash': hash_password(secrets.token_urlsafe(48)),
                 'role': 'customer',
                 'is_active': 1,
                 'notify_support': 1,

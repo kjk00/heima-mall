@@ -13,7 +13,7 @@
     const target=$(`#${section}-extra`);if(!target)return;
     $('#admin-refresh').disabled=true;
     try {
-      const result=await api(`/admin/${section}?page=${x.pages[section]}${section==='discussions'?'&kind='+x.kind:''}${section==='support'&&$('#admin-support-store').value?'&store_id='+$('#admin-support-store').value:''}`);
+      const result=await api(`/admin/${section}?page=${x.pages[section]}${window.MallPreferences?'&page_size='+window.MallPreferences.get().catalog_page_size:''}${section==='discussions'?'&kind='+x.kind:''}${section==='support'&&$('#admin-support-store').value?'&store_id='+$('#admin-support-store').value:''}`);
       if(sequence!==x.sequence||section!==state.section||!state.user)return;
       x.items=new Map(result.items.map(i=>[i.id,i]));
       if(section==='coupons')target.innerHTML=result.items.map(c=>`<article class="feature-card"><div class="feature-toolbar"><h3>${e(c.name)}</h3><span class="status ${c.is_active?'active':'inactive'}">${c.is_active?'已启用':'已停用'}</span></div><p>${e(c.code)} · ${e(couponTerms(c))} · 满 ¥${money(c.threshold)} 可用</p><p class="muted">已领取 ${c.claimed_count} / ${c.claim_limit} · ${date(c.starts_at)} 至 ${date(c.expires_at)}</p><div class="feature-actions"><button class="button secondary" data-extra="edit-coupon" data-id="${c.id}">编辑</button><button class="button secondary" data-extra="toggle-coupon" data-id="${c.id}">${c.is_active?'停用':'启用'}</button></div></article>`).join('');
@@ -22,7 +22,7 @@
       if(section==='support')target.innerHTML=result.items.map(c=>`<article class="feature-card"><div class="feature-toolbar"><h3>${e(c.name)}</h3><span class="status ${c.unread?'pending':'completed'}">${c.unread?`${c.unread} 条未读`:'已读'}</span></div><p class="muted">${e(c.store_name)} · ${e(c.phone)}</p><p class="extra-content-text">${e(c.last_message)}</p><button class="button primary" data-extra="conversation" data-id="${c.id}">进入会话</button></article>`).join('');
       if(!result.items.length)target.innerHTML='<p class="feature-empty">暂时没有记录。</p>';
       target.insertAdjacentHTML('beforeend',pager(result));
-      $('#last-refreshed').textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN')}`;
+      $('#last-refreshed').textContent=`更新于 ${window.MallPreferences ? date(new Date()) : new Date().toLocaleTimeString('zh-CN')}`;
     }catch(err){if(sequence===x.sequence)target.innerHTML=`<p class="error">${e(friendlyError(err))}</p><button class="button secondary" data-extra="reload">重新加载</button>`;}
     finally{if(sequence===x.sequence)$('#admin-refresh').disabled=false;}
   }
@@ -110,5 +110,5 @@
     if(!state.user)return;
     try{if($('#admin-chat-dialog').open)await chat();const result=await api('/admin/support?page_size=50');const count=result.unread_total;$('#admin-support-badge').hidden=!count;$('#admin-support-badge').textContent=count;if(state.section==='support')await load();}catch{}
   },5000);
-  window.adminFeatures={handles,load,orderOpened};
+  window.adminFeatures={handles,load,orderOpened,resetPreferencePages:()=>{for(const key of Object.keys(x.pages))x.pages[key]=1;}};
 })();

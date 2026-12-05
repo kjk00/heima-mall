@@ -4,11 +4,14 @@ import binascii
 import hashlib
 import json
 import os
+import sqlite3
+import time
 import tempfile
 import asyncio
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app import logic
 from app.async_contract import transaction
@@ -59,6 +62,33 @@ async def current_admin(request, connection):
     return require_admin((await logic.current_user(request, connection)))
 
 
+async def admin_diagnostics(user, request, connection):
+    """Protected aggregate status only; no URLs, credentials, or business rows."""
+    from app.resilience import query_backlog
+    require_super_admin(user)
+    state = request.app.state
+    health = getattr(state, 'runtime_health', None)
+    result = health.snapshot() if health is not None else {
+        'runtime': 'wsgi', 'monitoring': 'limited', 'workers': {}, 'counters': {}, 'alerts': {}}
+    sessions = getattr(state, 'session_store', None)
+    result['sessions'] = sessions.snapshot() if sessions is not None else {'mode': 'database', 'status': 'disabled'}
+    cache = state.catalog_cache
+    disabled = getattr(cache, 'disabled_until', getattr(cache, '_disabled_until', 0))
+    result['catalog'] = dict(getattr(cache, 'stats', {}),
+        snapshot_entries=len(getattr(cache, 'snapshots', {})),
+        snapshot_bytes=getattr(cache, 'snapshot_bytes', 0),
+        redis='disabled' if cache.backend is None else 'degraded' if time.monotonic() < disabled else 'available')
+    search = state.search_engine
+    result['search'] = ('disabled' if search is None else 'degraded'
+        if time.monotonic() < search._disabled_until else 'available')
+    try:
+        async with asyncio.timeout(2):
+            result['backlog'] = await query_backlog(connection)
+    except (sqlite3.DatabaseError, TimeoutError):
+        result['backlog'] = {'status': 'unavailable'}
+    return result
+
+
 async def admin_setup_status(request, connection):
     exists = (await connection.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1")).fetchone()
     return {'setup_required': not bool(exists), 'can_setup': False}
@@ -68,24 +98,40 @@ async def admin_login(payload, response, request, connection):
     return (await logic.login(payload, response, request, connection, admin_only=True))
 
 
+async def admin_store_login(payload, response, request, connection):
+    return await logic.login(payload, response, request, connection, admin_only=True, admin_scope='store')
+
+
+async def admin_super_login(payload, response, request, connection):
+    return await logic.login(payload, response, request, connection, admin_only=True, admin_scope='super')
+
+
 def admin_me(user):
     return require_admin(user)
 
 
-async def admin_dashboard(user, connection):
+async def admin_dashboard(user, connection, timezone_name='Asia/Shanghai'):
     require_admin(user)
+    try:
+        if not isinstance(timezone_name, str) or not 1 <= len(timezone_name) <= 64:
+            raise ValueError('invalid time zone')
+        reporting_zone = ZoneInfo(timezone_name)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise MallError(422, '统计时区无效，请选择有效的 IANA 时区') from None
     from app.order_expiration import expire_due_orders
     await expire_due_orders(connection, store_id=store_scope(user, None))
     orders_where, order_args = scope_clause(user)
     products_where, product_args = scope_clause(user)
     customers_where, customer_args = scope_clause(user, 'o.store_id')
-    china_time = timezone(timedelta(hours=8))
-    today = datetime.now(china_time).date()
+    today = datetime.now(reporting_zone).date()
+    def utc_midnight(day):
+        return datetime.combine(day, datetime.min.time(), tzinfo=reporting_zone).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    today_start, tomorrow_start = utc_midnight(today), utc_midnight(today + timedelta(days=1))
     summary = dict((await connection.execute("""SELECT COUNT(*) AS orders,
         COALESCE(SUM(CASE WHEN status='paid' AND refund_status!='approved' THEN total ELSE 0 END),0) AS revenue,
         SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_orders,
         SUM(CASE WHEN status='paid' AND fulfillment_status='unfulfilled' AND refund_status NOT IN ('pending','approved') THEN 1 ELSE 0 END) AS awaiting_shipment,
-        SUM(CASE WHEN date(created_at,'+8 hours')=? THEN 1 ELSE 0 END) AS today_orders FROM orders WHERE """ + orders_where, (str(today), *order_args))).fetchone())
+        SUM(CASE WHEN created_at>=? AND created_at<? THEN 1 ELSE 0 END) AS today_orders FROM orders WHERE """ + orders_where, (today_start, tomorrow_start, *order_args))).fetchone())
     summary = {key: value or 0 for key, value in summary.items()}
     summary.update(dict((await connection.execute("""SELECT COUNT(*) AS products,
         COALESCE(SUM(is_active),0) AS active_products,
@@ -93,10 +139,13 @@ async def admin_dashboard(user, connection):
     summary['customers'] = (await connection.execute("SELECT COUNT(*) FROM users u WHERE u.role='customer'" +
         (" AND EXISTS (SELECT 1 FROM orders o WHERE o.user_id=u.id AND " + customers_where + ")" if customer_args else ''), customer_args)).fetchone()[0]
     first_day = today - timedelta(days=6)
-    start = datetime.combine(first_day, datetime.min.time(), tzinfo=china_time).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    rows = (await connection.execute("""SELECT date(created_at,'+8 hours') AS day,COUNT(*) AS orders,
+    boundaries = [(utc_midnight(first_day + timedelta(days=offset)), utc_midnight(first_day + timedelta(days=offset+1)),
+                   str(first_day + timedelta(days=offset))) for offset in range(7)]
+    bucket = 'CASE ' + ' '.join('WHEN created_at>=? AND created_at<? THEN ?' for _ in boundaries) + ' END'
+    rows = (await connection.execute('SELECT ' + bucket + """ AS day,COUNT(*) AS orders,
         COALESCE(SUM(CASE WHEN status='paid' AND refund_status!='approved' THEN total ELSE 0 END),0) AS revenue
-        FROM orders WHERE created_at>=? AND """ + orders_where + ' GROUP BY day', (start, *order_args))).fetchall()
+        FROM orders WHERE created_at>=? AND created_at<? AND """ + orders_where + ' GROUP BY day',
+        (*[value for boundary in boundaries for value in boundary], boundaries[0][0], tomorrow_start, *order_args))).fetchall()
     by_day = {row['day']: dict(row) for row in rows}
     trend = []
     for offset in range(7):
@@ -104,7 +153,7 @@ async def admin_dashboard(user, connection):
         trend.append(by_day.get(day, {'day': day, 'orders': 0, 'revenue': 0}))
     recent = (await admin_orders(user, connection, page_size=5))['items']
     low_stock = [dict(row) for row in (await connection.execute('SELECT * FROM products WHERE is_active=1 AND stock<=10 AND ' + products_where + ' ORDER BY stock,id LIMIT 5', product_args))]
-    return {'summary': summary, 'trend': trend, 'recent_orders': recent, 'low_stock_products': low_stock}
+    return {'summary': summary, 'trend': trend, 'recent_orders': recent, 'low_stock_products': low_stock, 'timezone': timezone_name}
 
 
 async def admin_options(user, connection):

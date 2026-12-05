@@ -33,7 +33,7 @@ def selected_groups(backend, environment=None):
             groups.append('async_mysql')
     elif database == 'sqlite' and asynchronous:
         groups.append('async_sqlite')
-    if environment.get('REDIS_URL', '').strip():
+    if environment.get('REDIS_URL', '').strip() or environment.get('SESSION_REDIS_URL', '').strip():
         groups.append('cache')
     if environment.get('ELASTICSEARCH_URL', '').strip():
         groups.append('search')

@@ -20,7 +20,10 @@ def media_bytes(storage, filename: str):
     match = MEDIA_NAME.fullmatch(filename)
     if not match:
         raise MallError(404, '图片不存在')
-    content = storage.get(filename)
+    try:
+        content = storage.get(filename)
+    except OSError:
+        raise MallError(503, '图片存储暂时不可用，请稍后重试') from None
     if content is None:
         raise MallError(404, '图片不存在')
     return content, CONTENT_TYPES[match.group(1)]

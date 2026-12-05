@@ -184,7 +184,8 @@ class IndependentAuthContract:
         self.service.codec = None
         self.assertEqual(self.call('GET', '/api/auth/options')['body'], {
             'password': True, 'sms': False, 'wechat': False, 'jwt': False,
-            'session_mode': 'jwt-cookie', 'deployment': 'single-worker'})
+            'session_mode': 'session-cookie', 'session_backend': 'database',
+            'jwt_providers': [], 'deployment': 'single-worker'})
         for route, payload in (
                 ('/api/auth/sms/send', {'phone': '13900000001'}),
                 ('/api/auth/sms/login', {'phone': '13900000001', 'code': '123456'}),

@@ -2,8 +2,8 @@
 
 const $ = selector => document.querySelector(selector);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
-const money = cents => (cents / 100).toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
-const date = value => value ? new Date(value).toLocaleString('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}) : '—';
+const money = cents => window.MallPreferences ? window.MallPreferences.formatAmount(cents) : (cents / 100).toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const date = value => window.MallPreferences ? window.MallPreferences.formatDate(value) : value ? new Date(value).toLocaleString('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}) : '—';
 const imageURL = value => /^\/media\/[a-f0-9]{64}\.(png|jpg|webp)$/.test(value) ? value : `/static/images/${encodeURIComponent(value)}.svg`;
 const paths = {
   grid:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
@@ -23,15 +23,33 @@ const paths = {
   check:'<path d="m5 12 4 4L19 6"/>',
   info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.2"/>',
   wallet:'<path d="M20 7H4a2 2 0 0 1 0-4h13v4M3 5v14a2 2 0 0 0 2 2h15V7M20 11h-6v6h6"/><circle cx="16" cy="14" r=".7"/>',
+  settings:'<path d="m9 3-.5 2-2 .9-1.8-.5-2 3.4L4 10.3v3.4l-1.3 1.5 2 3.4 1.8-.5 2 .9.5 2h4l.5-2 2-.9 1.8.5 2-3.4-1.3-1.5v-3.4l1.3-1.5-2-3.4-1.8.5-2-.9-.5-2Z"/><circle cx="11" cy="12" r="3"/>',
 };
 const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.package}</svg>`;
-const titles = {dashboard:'经营概览',products:'商品管理',orders:'订单管理',users:'用户管理'};
+const titles = {dashboard:'经营概览',products:'商品管理',orders:'订单管理',users:'用户管理',settings:'系统设置'};
 const labels = {headphones:'降噪耳机',backpack:'双肩包',sneakers:'休闲鞋',candle:'香氛蜡烛',speaker:'蓝牙音箱',mug:'马克杯',skincare:'洁面乳',bottle:'保温水杯',sunglasses:'太阳镜',coffee:'挂耳咖啡',lamp:'桌面台灯',yoga:'瑜伽垫'};
-const freshFilter = () => ({q:'',status:'all',category:'',page:1,page_size:10,store_id:''});
+const adminScopeValues = new URLSearchParams(location.search || '').getAll('scope');
+const adminScope = adminScopeValues.length === 1 && ['store','super'].includes(adminScopeValues[0]) ? adminScopeValues[0] : null;
+const invalidAdminScope = adminScopeValues.length > 0 && !adminScope;
+const freshFilter = () => ({q:'',status:'all',category:'',page:1,page_size:window.MallPreferences?.get().catalog_page_size || 10,store_id:''});
 const state = {user:null,setupRequired:false,section:'dashboard',filters:{products:freshFilter(),orders:freshFilter(),users:freshFilter()},options:{categories:[],images:[]},products:new Map(),orders:new Map(),users:new Map(),editProduct:null,editorGeneration:0,uploadBusy:false,shippingOrder:null,confirmAction:null,confirmBusy:false};
 let requestSequence = 0;
+let authCheckSequence = 0;
 let toastTimer;
-const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('heima-mall') : null;
+let personalPreferenceGlobals = {language:'zh-CN',catalog_page_size:24};
+function syncAdminPreferences() {
+  if (!window.MallPreferences) return;
+  const prefs = window.MallPreferences.setContext(state.user,personalPreferenceGlobals);
+  document.documentElement.lang = prefs.language;
+}
+window.mallUpdatePreferenceGlobals = settings => {
+  personalPreferenceGlobals = {...personalPreferenceGlobals,language:settings.language,catalog_page_size:settings.catalog_page_size};
+  syncAdminPreferences();
+  if (window.MallPreferences) for (const section of ['products','orders','users']) {
+    state.filters[section].page = 1; state.filters[section].page_size = window.MallPreferences.get().catalog_page_size;
+  }
+};
+const channel = (() => { try { return typeof BroadcastChannel === 'function' ? new BroadcastChannel('heima-mall') : null; } catch { return null; } })();
 
 function mountIcons(root = document) {
   root.querySelectorAll('[data-icon]').forEach(element => { element.innerHTML = icon(element.dataset.icon); });
@@ -52,28 +70,46 @@ function showDialog(id) {
 }
 
 function closeDialog(id) { document.getElementById(id).close(); }
-function publish(resource) { channel?.postMessage({resource}); }
+function publish(resource) { try { channel?.postMessage({resource,...(resource === 'session' && adminScope ? {scope:adminScope} : {})}); } catch { /* Cross-tab updates are optional. */ } }
 function friendlyError(error) { return error instanceof TypeError ? '无法连接服务，请确认商城服务已启动后重试' : error.message; }
 
-function showAuth() {
+function redirectAdminLogin(scope = 'store', reason = '') {
+  const base = scope === 'super' ? '/admin/super-login' : '/admin/login';
+  const target = base + (['expired','signedout','forbidden'].includes(reason) ? '?reason=' + reason : '');
+  if (typeof location.replace === 'function') location.replace(target); else location.href = target;
+}
+
+function isAuthorizedAdmin(user) {
+  const flag = value => value === true || value === 1;
+  return !invalidAdminScope && !!user && user.role === 'admin' && flag(user.is_active) && Number.isSafeInteger(user.id) && user.id > 0 &&
+    (adminScope !== 'super' || flag(user.is_super_admin)) && (adminScope !== 'store' || user.is_super_admin === false || user.is_super_admin === 0) &&
+    (flag(user.is_super_admin) || ((user.is_super_admin === false || user.is_super_admin === 0) && Number.isSafeInteger(user.store_id) && user.store_id > 0));
+}
+
+function showAuth({scope = adminScope || 'store', reason = 'expired'} = {}) {
+  ++authCheckSequence;
   state.user = null;
+  syncAdminPreferences();
+  window.adminSystemSettings?.reset();
   ++requestSequence;
   document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
   $('#admin-app').hidden = true;
-  $('#admin-auth').hidden = false;
+  $('#admin-auth').hidden = true;
+  if ($('#admin-access-check')) $('#admin-access-check').hidden = false;
+  if ($('#admin-access-status')) $('#admin-access-status').textContent = '正在前往管理员登录页…';
   closeSidebar();
+  redirectAdminLogin(adminScope || scope,reason);
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(`/api${path}`, {...options,credentials:'same-origin',headers:{'Content-Type':'application/json','X-Requested-With':'HeimaMall',...options.headers}});
-  const data = await response.json();
+  const identity = state.user;
+  const {response,data} = await window.MallRequest.json(`/api${path}`, {...options,credentials:'same-origin',headers:{'Content-Type':'application/json','X-Requested-With':'HeimaMall',...options.headers,...(adminScope ? {'X-Admin-Scope':adminScope} : {})}});
   if (!response.ok) {
     const detail = Array.isArray(data.detail) ? data.detail.map(item => item.msg).join('；') : data.detail;
     const error = new Error(detail || '操作失败，请重试');
-    error.status = response.status;
-    if (state.user && (response.status === 401 || (response.status === 403 && detail !== '需要终端管理员权限'))) {
-      showAuth();
-      $('#admin-auth-error').textContent = '登录状态已失效，请重新使用管理员账号登录。';
+    window.MallRequest.markHttpError(error,response,options);
+    if (state.user && state.user === identity && (response.status === 401 || (response.status === 403 && detail !== '需要终端管理员权限'))) {
+      showAuth({scope:identity.is_super_admin === true || identity.is_super_admin === 1 ? 'super' : 'store',reason:response.status === 401 ? 'expired' : 'forbidden'});
     }
     throw error;
   }
@@ -125,11 +161,18 @@ async function loadOptions() {
   const store=state.options.stores.find(s=>s.id===state.user?.store_id);
   $('#admin-profile-name').textContent=`${state.user.name} · ${state.user.is_super_admin?'终端管理员':store?.name||'店铺管理员'}`;
   document.querySelectorAll('[data-store-action="new"]').forEach(button=>{button.hidden=!state.user?.is_super_admin;});
+  document.querySelectorAll('[data-section="settings"]').forEach(button=>{
+    button.hidden=!(state.user?.role==='admin' && state.user?.is_active && state.user?.is_super_admin);
+  });
+  window.adminSystemSettings?.applyPermissions();
 }
 
 async function enterAdmin(user) {
+  if (!isAuthorizedAdmin(user)) { showAuth({reason:'forbidden'}); return; }
   ++requestSequence;
   state.user = user;
+  syncAdminPreferences();
+  window.adminSystemSettings?.reset();
   for (const section of ['products','orders','users']) {
     state.filters[section] = freshFilter();
     state[section].clear();
@@ -140,14 +183,17 @@ async function enterAdmin(user) {
   state.editProduct=null;state.shippingOrder=null;state.confirmAction=null;
   state.options={categories:[],images:[],stores:[]};
   state.setupRequired = false;
-  configureAuth(false);
   $('#admin-auth').hidden = true;
+  if ($('#admin-access-check')) $('#admin-access-check').hidden = true;
   $('#admin-app').hidden = false;
   $('#admin-profile-name').textContent = user.name;
   $('#admin-avatar').textContent = [...user.name][0] || '管';
   $('#dashboard-greeting').textContent = `${user.name}，今天也为好生意加油。`;
-  try { await loadOptions(); } catch (error) { toast(friendlyError(error)); }
-  await navigate(titles[location.hash.slice(1)] ? location.hash.slice(1) : 'dashboard', false);
+  try { await loadOptions(); } catch (error) { if (state.user === user) toast(friendlyError(error)); }
+  if (state.user !== user) return;
+  const requestedSection = location.hash.slice(1);
+  const preferred = {home:'dashboard',products:'products',orders:'orders'}[window.MallPreferences?.get().default_entry] || 'dashboard';
+  await navigate(titles[requestedSection] && (requestedSection !== 'settings' || user.is_super_admin) ? requestedSection : preferred, false);
 }
 
 function closeSidebar() {
@@ -158,8 +204,9 @@ function closeSidebar() {
 
 async function navigate(section, updateHash = true) {
   if (!titles[section] || !state.user) return;
+  if (section === 'settings' && !state.user.is_super_admin) { toast('需要终端管理员权限'); return; }
   state.section = section;
-  if (updateHash) history.replaceState(null,'',`${location.pathname}#${section}`);
+  if (updateHash) history.replaceState(null,'',`${location.pathname}${location.search || ''}#${section}`);
   document.querySelectorAll('[data-panel]').forEach(panel => { panel.hidden = panel.dataset.panel !== section; });
   document.querySelectorAll('[data-section]').forEach(button => {
     button.classList.toggle('active',button.dataset.section === section);
@@ -221,8 +268,25 @@ function renderDashboard(data) {
   $('#dashboard-content').innerHTML = `<div class="stats-grid">${cards.map(card => `<article class="stat-card"><div class="stat-label">${card.label}<span>${icon(card.icon)}</span></div><div class="stat-value ${card.className || ''}">${card.value}</div><div class="stat-note">${card.note}</div></article>`).join('')}</div><div class="dashboard-grid"><section class="panel"><div class="panel-heading"><div><h2>近 7 天下单趋势</h2><p>看见每天的经营进展</p></div><span>最近 7 天</span></div><div class="chart" role="img" aria-label="近7天每日订单数：${data.trend.map(day => `${day.day} ${day.orders}笔`).join('，')}">${data.trend.map(day => `<div class="chart-column" title="${day.day}：${day.orders} 笔订单，已支付 ¥${money(day.revenue)}"><span class="chart-value">${day.orders}</span><div class="chart-bar" style="height:${Math.max(3,day.orders / maxOrders * 112)}px"></div><span class="chart-label">${day.day.slice(5).replace('-','/')}</span></div>`).join('')}</div><div class="chart-caption">近 7 天下单的已支付金额：¥${money(data.trend.reduce((sum,day) => sum + day.revenue,0))} · 支付仅用于演示</div></section><section class="panel"><div class="panel-heading"><div><h2>今天的待办</h2><p>把下一步安排得明明白白</p></div></div><div class="tasks"><button class="task-row" data-action="filter-link" data-target="orders" data-status="unfulfilled"><div>${icon('truck')}待发货订单</div><strong>${summary.awaiting_shipment}</strong></button><button class="task-row" data-action="filter-link" data-target="orders" data-status="pending"><div>${icon('receipt')}待支付订单</div><strong>${summary.pending_orders}</strong></button><button class="task-row" data-action="filter-link" data-target="products" data-status="low_stock"><div>${icon('package')}库存不足</div><strong>${summary.low_stock}</strong></button></div></section></div><div class="dashboard-bottom"><section class="panel"><div class="panel-heading"><h2>最近订单</h2><button data-action="filter-link" data-target="orders" data-status="all">查看全部 ↗</button></div><div class="table-scroll"><table class="recent-orders"><thead><tr><th>订单 / 商品</th><th>金额</th><th>状态</th><th class="right">操作</th></tr></thead><tbody>${data.recent_orders.length ? orderRows(data.recent_orders,true) : emptyRow(4,'还没有订单，去商城体验一次下单吧。')}</tbody></table></div></section><section class="panel"><div class="panel-heading"><h2>库存提醒</h2><span>可售库存 ≤10</span></div><div class="low-stock-list">${data.low_stock_products.length ? data.low_stock_products.map(product => `<div class="low-stock-item"><img class="table-thumb" src="${imageURL(product.image)}" style="background:${escapeHTML(product.color)}" alt="${escapeHTML(product.name)}"><div><div class="cell-title">${escapeHTML(product.name)}</div><span class="cell-subtitle">剩余 <strong>${product.stock}</strong> 件</span></div><button data-action="edit-product" data-id="${product.id}">补货</button></div>`).join('') : '<p class="dashboard-empty">库存充足，好物正在等着被喜欢。</p>'}</div></section></div>`;
 }
 
-async function loadCurrent() {
+async function loadCurrent({explicit = false} = {}) {
   if (!state.user) return;
+  window.adminSystemSettings?.applyPermissions();
+  if (state.section === 'settings' && !state.user.is_super_admin) { await navigate('dashboard'); return; }
+  if (state.section === 'settings') {
+    const sequence = ++requestSequence;
+    $('#admin-refresh').disabled = true;
+    try {
+      if (!window.adminSystemSettings) {
+        const message = '系统设置组件加载失败，请刷新浏览器页面后重试。';
+        $('#system-settings-error').textContent = message;
+        toast(message);
+        return;
+      }
+      await window.adminSystemSettings.load({notifyDirty: explicit});
+    }
+    finally { if (sequence === requestSequence) $('#admin-refresh').disabled = false; }
+    return;
+  }
   if(window.adminFeatures?.handles(state.section)) { ++requestSequence; await window.adminFeatures.load();return; }
   const sequence = ++requestSequence;
   const section = state.section;
@@ -231,7 +295,7 @@ async function loadCurrent() {
   if (section === 'dashboard') $('#dashboard-content').innerHTML = '<div class="panel dashboard-empty">正在加载经营数据…</div>';
   else document.getElementById(`${section}-table`).innerHTML = emptyRow(columns[section],'正在加载…');
   try {
-    const parameters = section === 'dashboard' ? '' : '?' + new URLSearchParams(state.filters[section]);
+    const parameters = section === 'dashboard' ? (window.MallPreferences ? '?timezone_name=' + encodeURIComponent(window.MallPreferences.get().timezone) : '') : '?' + new URLSearchParams(state.filters[section]);
     const result = await api(`/admin/${section}${parameters}`);
     if (sequence !== requestSequence || !state.user) return;
     if (section === 'dashboard') renderDashboard(result);
@@ -243,7 +307,7 @@ async function loadCurrent() {
       document.getElementById(`${section}-table`).innerHTML = result.items.length ? renderer(result.items) : emptyRow(columns[section],'暂时没有符合条件的记录');
       pagination(section,result);
     }
-    $('#last-refreshed').textContent = `更新于 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
+    $('#last-refreshed').textContent = `更新于 ${window.MallPreferences ? date(new Date()) : new Date().toLocaleTimeString('zh-CN',{hour12:false})}${window.MallPreferences ? ' · 统计时区 ' + window.MallPreferences.get().timezone : ''}`;
   } catch (error) {
     if (sequence !== requestSequence || !state.user) return;
     if (section === 'dashboard') $('#dashboard-content').innerHTML = `<div class="panel dashboard-empty">${escapeHTML(friendlyError(error))}<br><button class="button secondary" data-action="refresh">重新加载</button></div>`;
@@ -389,18 +453,8 @@ document.addEventListener('click',async event => {
 
 $('#admin-auth-form').addEventListener('submit',async event => {
   event.preventDefault();
-  const button = $('#admin-auth-submit');
-  if (button.disabled || state.setupRequired) return;
-  button.disabled = true;
-  $('#admin-auth-error').textContent = '';
-  const payload = Object.fromEntries(new FormData(event.target));
-  try {
-    const user = await api('/admin/auth/login',{method:'POST',body:JSON.stringify(payload)});
-    event.target.reset();publish('session');await enterAdmin(user);toast('欢迎进入管理中心');
-  } catch (error) {
-    $('#admin-auth-error').textContent = friendlyError(error);
-    refreshAdminCaptcha();
-  } finally { button.disabled = false; }
+  event.target.reset();
+  redirectAdminLogin(adminScope || 'store');
 });
 
 $('#admin-captcha-image').addEventListener('click', refreshAdminCaptcha);
@@ -497,12 +551,13 @@ $('#menu-toggle').addEventListener('click',() => {
   $('#sidebar-backdrop').hidden = !open;$('#menu-toggle').setAttribute('aria-expanded',String(open));
 });
 $('#sidebar-backdrop').addEventListener('click',closeSidebar);
-$('#admin-refresh').addEventListener('click',async () => { try { await loadOptions();await loadCurrent(); } catch (error) { toast(friendlyError(error)); } });
+$('#admin-refresh').addEventListener('click',async () => { try { await loadOptions();await loadCurrent({explicit:true}); } catch (error) { toast(friendlyError(error)); } });
 $('#admin-logout').addEventListener('click',async () => {
   const button = $('#admin-logout');
   if (button.disabled) return;
+  const scope = adminScope || (state.user?.is_super_admin === true || state.user?.is_super_admin === 1 ? 'super' : 'store');
   button.disabled = true;
-  try { await api('/auth/logout',{method:'POST'});showAuth();configureAuth(false);publish('session');toast('已退出后台'); }
+  try { await api('/auth/logout',{method:'POST'});publish('session');showAuth({scope,reason:'signedout'}); }
   catch (error) { toast(friendlyError(error)); }
   finally { button.disabled = false; }
 });
@@ -510,28 +565,126 @@ window.addEventListener('hashchange',() => { if (state.user) navigate(location.h
 window.addEventListener('focus',() => { if (state.user && !document.querySelector('dialog[open]')) loadCurrent(); });
 if (channel) channel.onmessage = async event => {
   if (!state.user) return;
+  if (event.data?.resource === 'session') {
+    const scope = ['store','super'].includes(event.data.scope) ? event.data.scope : null;
+    if (scope !== adminScope) return;
+  }
+  if (event.data?.resource === 'system-settings' && window.MallPreferences) {
+    const identity = state.user;
+    try { const settings = await api('/system/settings'); if (state.user === identity) window.mallUpdatePreferenceGlobals(settings); } catch {}
+  }
   if (event.data?.resource === 'session' || event.data?.resource === 'users') {
-    try { state.user = await api('/admin/auth/me'); } catch { return; }
+    const identity = state.user;
+    try {
+      const user = await api('/admin/auth/me');
+      if (state.user !== identity) return;
+      if (['id','role','is_active','is_super_admin','store_id'].some(key => user[key] !== identity[key])) {
+        await enterAdmin(user);
+        return;
+      }
+      Object.assign(identity, user);
+    } catch { return; }
   }
   if (!document.querySelector('dialog[open]')) loadCurrent();
 };
 setInterval(() => { if (state.user && !document.hidden && !document.querySelector('dialog[open]')) loadCurrent(); },30000);
 
+function adminEntryTarget(scope) {
+  const section = location.hash.slice(1);
+  const allowed = Object.prototype.hasOwnProperty.call(titles, section) && (scope === 'super' || section !== 'settings');
+  return '/admin?scope=' + scope + '#' + (allowed ? section : scope === 'super' ? 'dashboard' : 'stores');
+}
+
+function setAdminEntryChoices(scopes = []) {
+  for (const scope of ['store','super']) {
+    const link = $('#admin-entry-' + scope);
+    if (!link) continue;
+    const authorized = scopes.includes(scope);
+    link.href = authorized ? adminEntryTarget(scope) : scope === 'super' ? '/admin/super-login' : '/admin/login';
+    link.textContent = authorized ? scope === 'super' ? '进入系统管理后台' : '进入店铺管理后台' : scope === 'super' ? '超级管理员登录' : '店铺管理登录';
+  }
+}
+
+async function recoverScopedAdminEntry(sequence) {
+  const scopes = ['store','super'];
+  const results = await Promise.allSettled(scopes.map(scope => api('/admin/auth/me',{headers:{'X-Admin-Scope':scope}})));
+  if (sequence !== authCheckSequence) return true;
+  const temporaryFailure = results.find(result => result.status === 'rejected' && ![401,403].includes(result.reason.status));
+  if (temporaryFailure) throw temporaryFailure.reason;
+  const authorized = scopes.filter((scope,index) => {
+    const result = results[index];
+    return result.status === 'fulfilled' && isAuthorizedAdmin(result.value) &&
+      (scope === 'super' ? result.value.is_super_admin === true || result.value.is_super_admin === 1 : result.value.is_super_admin === false || result.value.is_super_admin === 0);
+  });
+  if (authorized.length === 1) {
+    const target = adminEntryTarget(authorized[0]);
+    if (typeof location.replace === 'function') location.replace(target); else location.href = target;
+    return true;
+  }
+  if (authorized.length === 2) {
+    setAdminEntryChoices(authorized);
+    if ($('#admin-access-title')) $('#admin-access-title').textContent = '请选择管理后台';
+    if ($('#admin-access-status')) $('#admin-access-status').textContent = '店铺与系统管理登录均有效，请选择要进入的后台。';
+    return true;
+  }
+  return false;
+}
+
 async function initialize() {
+  const sequence = ++authCheckSequence;
   $('#admin-auth-retry').disabled = true;
+  $('#admin-auth').hidden = true;
+  $('#admin-app').hidden = true;
+  setAdminEntryChoices();
+  if ($('#admin-access-title')) $('#admin-access-title').textContent = '正在连接管理中心';
+  if ($('#admin-access-check')) $('#admin-access-check').hidden = false;
+  if ($('#admin-access-status')) $('#admin-access-status').textContent = '正在检查管理权限，请稍候…';
+  if ($('#admin-access-retry')) { $('#admin-access-retry').hidden = true; $('#admin-access-retry').disabled = true; }
+  if (invalidAdminScope) { showAuth({reason:'forbidden'}); return; }
   try {
-    const setup = await api('/admin/setup');
-    configureAuth(setup.setup_required);
-    try { await enterAdmin(await api('/admin/auth/me')); }
-    catch (error) { if (![401,403].includes(error.status)) throw error; }
+    if (window.MallPreferences) {
+      try { const settings = await api('/system/settings'); if (sequence !== authCheckSequence) return; personalPreferenceGlobals = settings; syncAdminPreferences(); } catch {}
+    }
+    if (sequence !== authCheckSequence) return;
+    const user = await api('/admin/auth/me');
+    if (sequence !== authCheckSequence) return;
+    await enterAdmin(user);
   } catch (error) {
-    $('#admin-auth-description').textContent = error.status === 404 ? '后台接口尚未加载，请先重启商城服务。' : friendlyError(error);
-    $('#admin-auth-form').hidden = true;$('#admin-auth-retry').hidden = false;
-    $('#admin-auth-retry').textContent = '重新连接';
-  } finally { $('#admin-auth-retry').disabled = false; }
+    if (sequence !== authCheckSequence) return;
+    if (!adminScope && [401,403].includes(error.status)) {
+      try { if (await recoverScopedAdminEntry(sequence)) return; }
+      catch (recoveryError) { error = recoveryError; }
+      if (sequence !== authCheckSequence) return;
+    }
+    if ([401,403].includes(error.status)) { showAuth({reason:error.status === 401 ? 'expired' : 'forbidden'}); return; }
+    if ($('#admin-access-status')) $('#admin-access-status').textContent = error.status === 404 ? '后台接口尚未加载，请联系系统管理员。' : friendlyError(error);
+    if ($('#admin-access-retry')) $('#admin-access-retry').hidden = false;
+  } finally { $('#admin-auth-retry').disabled = false; if ($('#admin-access-retry')) $('#admin-access-retry').disabled = false; }
 }
 
 $('#admin-auth-retry').addEventListener('click',initialize);
+$('#admin-access-retry')?.addEventListener('click',initialize);
 mountIcons();
 $('#admin-year').textContent = new Date().getFullYear();
+syncAdminPreferences();
+window.MallPreferences?.configure({api,toast,controls:'.topbar-actions',sync:syncAdminPreferences,
+  action:async action => {
+    if (action === 'search') { document.querySelector(`#${state.section}-filter input[name=q]`)?.focus(); return; }
+    if (action === 'cart') { location.assign('/?open=cart'); return; }
+    if (state.user) await navigate({home:'dashboard',products:'products',orders:'orders'}[action] || 'dashboard');
+  },
+  changed:async preferences => {
+    window.MallPreferences.setContext(state.user,personalPreferenceGlobals,preferences);
+    document.documentElement.lang = window.MallPreferences.get().language;
+    for (const section of ['products','orders','users']) { state.filters[section].page = 1; state.filters[section].page_size = window.MallPreferences.get().catalog_page_size; }
+    window.adminFeatures?.resetPreferencePages?.();
+    if (state.user) await loadCurrent();
+  },
+});
+if (adminScope) {
+  const brandLink = $('#admin-sidebar .admin-brand');
+  if (brandLink) brandLink.href = `/admin?scope=${adminScope}`;
+  const settingsLink = $('#personal-admin-settings-link');
+  if (settingsLink) settingsLink.href = `/admin?scope=${adminScope}#settings`;
+}
 document.addEventListener('DOMContentLoaded',initialize,{once:true});

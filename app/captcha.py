@@ -1,5 +1,6 @@
 """Dependency-free login captcha: distorted bitmap text rendered as PNG."""
 import base64
+import math
 import secrets
 import struct
 import zlib
@@ -64,35 +65,122 @@ def png_bytes(width, height, pixels):
             + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
 
 
+def _blend(pixels, x, y, color, coverage=255):
+    if 0 <= x < WIDTH and 0 <= y < HEIGHT:
+        offset = (y * WIDTH + x) * 3
+        if coverage == 255:
+            pixels[offset:offset + 3] = bytes(color)
+        else:
+            inverse = 255 - coverage
+            for channel in range(3):
+                pixels[offset + channel] = (pixels[offset + channel] * inverse
+                                            + color[channel] * coverage) // 255
+
+
+def _draw_curve(pixels, color, thickness=1):
+    """Draw a bounded cubic curve across the image, rather than straight strikes."""
+    points = ((-4, secrets.randbelow(HEIGHT)),
+              (WIDTH // 3 + secrets.randbelow(25) - 12, secrets.randbelow(HEIGHT)),
+              (WIDTH * 2 // 3 + secrets.randbelow(25) - 12, secrets.randbelow(HEIGHT)),
+              (WIDTH + 4, secrets.randbelow(HEIGHT)))
+    radius = thickness // 2
+    for step in range(WIDTH * 2 + 1):
+        t = step / (WIDTH * 2)
+        inverse = 1 - t
+        weights = (inverse ** 3, 3 * inverse ** 2 * t, 3 * inverse * t ** 2, t ** 3)
+        x = round(sum(weight * point[0] for weight, point in zip(weights, points)))
+        y = round(sum(weight * point[1] for weight, point in zip(weights, points)))
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                _blend(pixels, x + dx, y + dy, color)
+
+
+def _glyph_mask(character):
+    """Return a tightly bounded, independently warped antialiased glyph mask."""
+    rows = FONT[character]
+    source_width = 27 + secrets.randbelow(6)
+    source_height = 38 + secrets.randbelow(7)
+    angle = (secrets.randbelow(25) - 12) * math.pi / 180
+    cosine, sine = math.cos(angle), math.sin(angle)
+    shear = (secrets.randbelow(25) - 12) / 100
+    bend_x = .7 + secrets.randbelow(9) / 10
+    bend_y = .4 + secrets.randbelow(7) / 10
+    phase_x = secrets.randbelow(629) / 100
+    phase_y = secrets.randbelow(629) / 100
+    extent_x = source_width / 2 + abs(shear) * source_height / 2 + bend_x
+    extent_y = source_height / 2 + bend_y
+    half_width = cosine * extent_x + abs(sine) * extent_y
+    half_height = abs(sine) * extent_x + cosine * extent_y
+    width, height = 29 + secrets.randbelow(5), 43 + secrets.randbelow(6)
+    x_scale, y_scale = 2 * half_width / width, 2 * half_height / height
+    x_wave, y_wave = math.tau / source_height, math.tau / source_width
+    mask = bytearray(width * height)
+
+    # Inverse mapping avoids holes from forward splatting. Four subpixel samples
+    # keep strokes smooth and legible when the browser shrinks the small image.
+    for y in range(height):
+        for x in range(width):
+            hits = 0
+            for dy in (.25, .75):
+                target_y = (y + dy - height / 2) * y_scale
+                for dx in (.25, .75):
+                    target_x = (x + dx - width / 2) * x_scale
+                    rotated_x = cosine * target_x + sine * target_y
+                    rotated_y = -sine * target_x + cosine * target_y
+                    source_y = rotated_y - bend_y * math.sin(rotated_x * y_wave + phase_y)
+                    source_x = rotated_x - shear * source_y - bend_x * math.sin(source_y * x_wave + phase_x)
+                    column = (source_x / source_width + .5) * GLYPH_WIDTH
+                    row = (source_y / source_height + .5) * GLYPH_HEIGHT
+                    if 0 <= column < GLYPH_WIDTH and 0 <= row < GLYPH_HEIGHT:
+                        hits += bool(rows[int(row)] & (1 << (GLYPH_WIDTH - 1 - int(column))))
+            mask[y * width + x] = hits * 255 // 4
+
+    occupied = [index for index, value in enumerate(mask) if value]
+    left = min(index % width for index in occupied)
+    right = max(index % width for index in occupied) + 1
+    top, bottom = occupied[0] // width, occupied[-1] // width + 1
+    cropped = bytearray().join(mask[y * width + left:y * width + right] for y in range(top, bottom))
+    return right - left, bottom - top, cropped
+
+
 def render(code):
-    background = tuple(secrets.randbelow(16) + 240 for _ in range(3))
+    background = tuple(secrets.randbelow(12) + 242 for _ in range(3))
     pixels = bytearray(background * (WIDTH * HEIGHT))
 
-    def put(x, y, color):
-        if 0 <= x < WIDTH and 0 <= y < HEIGHT:
-            offset = (y * WIDTH + x) * 3
-            pixels[offset:offset + 3] = bytes(color)
-
-    for index, character in enumerate(code):
-        color = dark_color()
-        left = MARGIN + index * (GLYPH_WIDTH * SCALE + GAP)
-        top = MARGIN + secrets.randbelow(JITTER + 1)
-        for row, bits in enumerate(FONT[character]):
-            for column in range(GLYPH_WIDTH):
-                if bits & (1 << (GLYPH_WIDTH - 1 - column)):
-                    for dy in range(SCALE):
-                        for dx in range(SCALE):
-                            put(left + column * SCALE + dx, top + row * SCALE + dy, color)
+    # Layer pale broad curves, short fragments and speckles behind the text.
+    # Their contrast stays below the glyphs, so interference survives resizing
+    # without covering distinguishing strokes of the deliberately small font.
     for _ in range(3):
-        color = dark_color()
-        x0, y0 = secrets.randbelow(WIDTH), secrets.randbelow(HEIGHT)
-        x1, y1 = secrets.randbelow(WIDTH), secrets.randbelow(HEIGHT)
-        steps = max(abs(x1 - x0), abs(y1 - y0), 1)
-        for step in range(steps + 1):
-            put(x0 + (x1 - x0) * step // steps, y0 + (y1 - y0) * step // steps, color)
-    for _ in range(160):
-        put(secrets.randbelow(WIDTH), secrets.randbelow(HEIGHT),
-            tuple(secrets.randbelow(160) + 60 for _ in range(3)))
+        _draw_curve(pixels, tuple(secrets.randbelow(24) + 199 for _ in range(3)), thickness=2)
+    for _ in range(22):
+        x, y = secrets.randbelow(WIDTH), secrets.randbelow(HEIGHT)
+        color = tuple(secrets.randbelow(20) + 209 for _ in range(3))
+        for dx in range(3 + secrets.randbelow(6)):
+            _blend(pixels, x + dx, y, color)
+    for _ in range(150):
+        _blend(pixels, secrets.randbelow(WIDTH), secrets.randbelow(HEIGHT),
+               tuple(secrets.randbelow(45) + 175 for _ in range(3)))
+
+    glyphs = [_glyph_mask(character) for character in code]
+    gaps = [4 + secrets.randbelow(5) for _ in range(max(0, len(glyphs) - 1))]
+    available = WIDTH - sum(width for width, _, _ in glyphs) - sum(gaps)
+    left = 4 + secrets.randbelow(max(1, available - 7))
+    ink = dark_color()
+    for index, (width, height, mask) in enumerate(glyphs):
+        top = 6 + secrets.randbelow(HEIGHT - height - 11)
+        # All letters share ink, so a unique flat color cannot isolate a letter.
+        color = ink
+        for y in range(height):
+            for x in range(width):
+                coverage = mask[y * width + x]
+                if coverage:
+                    _blend(pixels, left + x, top + y, color, coverage)
+        left += width + (gaps[index] if index < len(gaps) else 0)
+
+    # Only one hairline uses the same ink; the other stays low contrast.
+    # Both are curves crossing letter boundaries, with a fixed work budget.
+    _draw_curve(pixels, ink)
+    _draw_curve(pixels, tuple(secrets.randbelow(24) + 164 for _ in range(3)))
     return png_bytes(WIDTH, HEIGHT, pixels)
 
 

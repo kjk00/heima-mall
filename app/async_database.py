@@ -14,7 +14,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.database import Database
 from app.refund_status import REFUND_STATUS_BACKFILL, REFUND_STATUS_VALUES
-from app.mysql import MySQLDatabase, Row, translate_sql, SESSION_ADDITIONS
+from app.mysql import (MySQLDatabase, Row, translate_sql, SESSION_ADDITIONS,
+                       SYSTEM_SETTINGS_COLUMNS_SQL, system_settings_migrations)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -211,6 +212,10 @@ class AsyncDatabase:
             for sql in (ROOT / 'app/mysql_schema.sql').read_text().split(';'):
                 if sql.strip():
                     await connection.execute(sql)
+            settings_columns = (await connection.execute(SYSTEM_SETTINGS_COLUMNS_SQL,
+                                    (self.settings.name, 'system_settings'))).fetchall()
+            for sql in system_settings_migrations(settings_columns):
+                await connection.execute(sql)
             for column, ddl in SESSION_ADDITIONS.items():
                 if not (await connection.execute('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?',
                                                  (self.settings.name, 'sessions', column))).fetchone():

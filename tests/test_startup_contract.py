@@ -84,6 +84,14 @@ with patch('app.config.load_environment', side_effect=AssertionError('environmen
         self.assertNotIn('search_sync', groups)
         self.assertNotIn('storage', groups)
 
+    def test_a_dedicated_session_redis_selects_the_redis_dependency(self):
+        environment = {'DATABASE_BACKEND': 'sqlite', 'REDIS_URL': '',
+                       'SESSION_REDIS_URL': 'redis://session-cache.example/0'}
+        self.assertIn('cache', selected_groups('stdlib', environment))
+        self.assertIn('cache', selected_groups('fastapi', environment))
+        environment['SESSION_REDIS_URL'] = ''
+        self.assertNotIn('cache', selected_groups('stdlib', environment))
+
     def test_missing_dependency_report_names_distributions_and_imports(self):
         with patch('app.dependencies.importlib.util.find_spec',
                    side_effect=lambda name: None if name in {'aiosqlite', 'jwt'} else object()):

@@ -15,10 +15,10 @@ function element(selector) {
 let responseStatus = 200;
 let responseData;
 let responseOverrides;
-const requests=[];
+const requests=[],redirects=[];
 const context = vm.createContext({
   document:{querySelector:element,getElementById:id=>element('#'+id),querySelectorAll:selector=>selector==='[data-store-action="new"]'?[element('new-store')]:[],addEventListener(){},body:{style:{}}},
-  window:{addEventListener(){}},location:{hash:'',pathname:'/admin'},history:{replaceState(){}},
+  window:{addEventListener(){}},location:{hash:'',pathname:'/admin',replace(value){redirects.push(value);}},history:{replaceState(){}},
   URLSearchParams,setInterval(){},setTimeout(){},clearTimeout(){},
   FormData:class {constructor(form){this.form=form;} *[Symbol.iterator](){yield* Object.entries(this.form.fields||{});}},
   fetch:async(path,options={})=>{
@@ -27,7 +27,7 @@ const context = vm.createContext({
     return {ok:response.status<400,status:response.status,json:async()=>response.data};
   },
 });
-vm.runInContext(fs.readFileSync('app/static/admin.js','utf8'),context);
+vm.runInContext(fs.readFileSync('app/static/request.js','utf8'),context);vm.runInContext(fs.readFileSync('app/static/admin.js','utf8'),context);
 async function run(code){return vm.runInContext(code,context);}
 (async()=>{
   await run('configureAuth(true)');
@@ -36,8 +36,11 @@ async function run(code){return vm.runInContext(code,context);}
   assert.match(element('#admin-auth-note').textContent,/manage_admin\.py.*--super-admin/);
   assert.match(element('#admin-auth-description').textContent,/服务器终端/);
   const beforeBlockedSubmit=requests.length;
-  await element('#admin-auth-form').listeners.submit({preventDefault(){},target:{}});
+  let legacyCleared=false;
+  await element('#admin-auth-form').listeners.submit({preventDefault(){},target:{reset(){legacyCleared=true;}}});
   assert.equal(requests.length,beforeBlockedSubmit,'The hidden setup form must not send any HTTP request');
+  assert.equal(legacyCleared,true,'Legacy inline credentials must be cleared before navigation');
+  assert.equal(redirects.at(-1),'/admin/login');
 
   responseOverrides={
     '/api/admin/setup':{status:200,data:{setup_required:false,can_setup:false}},
@@ -47,24 +50,23 @@ async function run(code){return vm.runInContext(code,context);}
   const beforeRetry=requests.length;
   await element('#admin-auth-retry').listeners.click();
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(await run('state.setupRequired'),false);
-  assert.equal(element('#admin-auth-form').hidden,false);
-  assert.equal(element('#admin-auth-retry').hidden,true);
+  assert.equal(element('#admin-auth').hidden,true);
+  assert.equal(element('#admin-app').hidden,true);
   assert.equal(element('#admin-auth-retry').disabled,false);
-  assert(requests.slice(beforeRetry).some(request=>request.path==='/api/admin/setup'));
+  assert(requests.slice(beforeRetry).some(request=>request.path==='/api/admin/auth/me'));
+  assert.equal(redirects.at(-1),'/admin/login?reason=expired');
   assert(!requests.slice(beforeRetry).some(request=>request.options.method==='POST'));
   responseOverrides=undefined;
 
   responseStatus=401;responseData={detail:'账号或密码不正确'};
-  await run('configureAuth(false)');
-  assert.equal(element('#admin-auth-form').hidden,false);
   const beforeLogin=requests.length;
   await element('#admin-auth-form').listeners.submit({preventDefault(){},target:{
     fields:{phone:'13900000001',password:'test-only',captcha_id:'test-captcha',captcha_code:'ABCD'},
     reset(){},
   }});
   const posted=requests.slice(beforeLogin).filter(request=>request.options.method==='POST');
-  assert.deepEqual(posted.map(request=>request.path),['/api/admin/auth/login']);
+  assert.deepEqual(posted,[],'The legacy inline form must delegate authentication to the dedicated page');
+  assert.equal(redirects.at(-1),'/admin/login');
   assert(!requests.some(request=>request.path==='/api/admin/setup'&&request.options.method==='POST'));
   await new Promise(resolve=>setImmediate(resolve));
   responseStatus=200;

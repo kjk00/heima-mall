@@ -1,0 +1,12 @@
+.system-settings-form{max-width:760px;padding:25px}
+.system-settings-form fieldset{border:0;margin:0;padding:0;min-width:0}
+.system-settings-form label{display:block;font-size:12px;color:#8a6e9c;margin:0 0 22px}
+.system-settings-form input,.system-settings-form textarea,.system-settings-form select{display:block;width:100%;margin-top:8px;border:1px solid #e5dbea;border-radius:7px;padding:11px 12px;font:inherit;color:var(--ink);background:#fff}
+.system-settings-form textarea{resize:vertical;line-height:1.7;min-height:82px}
+.system-settings-form select{max-width:240px}
+.system-settings-form small{display:block;font-size:10px;line-height:1.8;color:#a58cb6;margin-top:7px}
+.system-settings-form[aria-busy="true"] :disabled{cursor:wait}
+.system-settings-form .settings-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:20px}
+.system-settings-form .settings-status{font-size:11px;line-height:1.8;color:#967ca9;min-height:20px;margin:17px 0 0}
+.system-settings-form .error{min-height:20px;margin:0 0 12px}
+@media(max-width:650px){.system-settings-form{padding:20px 17px}.system-settings-form label{font-size:11px}.system-settings-form input,.system-settings-form textarea,.system-settings-form select{padding:10px}}

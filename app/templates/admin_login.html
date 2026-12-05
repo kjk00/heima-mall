@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#6245d6">
+  <meta name="robots" content="noindex,nofollow"><title>管理员登录 · 黑马商城</title>
+  <link rel="icon" href="/static/images/favicon.svg"><link rel="stylesheet" href="/static/admin.css"><link rel="stylesheet" href="/static/admin_login.css">
+  <script src="/static/request.js" defer></script><script src="/static/admin_login.js" defer></script>
+</head>
+<body data-login-scope="{{ login_scope }}">
+  <main class="auth-page admin-login-page">
+    <section class="auth-intro" aria-labelledby="admin-login-intro-title">
+      <a href="/" class="admin-brand"><span class="brand-symbol">hm<i></i></span><span>黑马商城<small>HEIMA MALL / CONSOLE</small></span></a>
+      <div class="intro-copy"><span class="eyebrow">A LITTLE CARE GOES A LONG WAY</span><h1 id="admin-login-intro-title"><span data-login-copy="store">好生意，<br>从用心管理店铺开始。</span><span data-login-copy="super">用心管理，<br>让整个商城有序运转。</span></h1><p><span data-login-copy="store">管理本店资料、商品、订单与客服，<br>把每一天的经营安排得更好。</span><span data-login-copy="super">查看全站经营、管理店铺与账号，<br>统一维护商城规则和系统设置。</span></p><div class="admin-login-features"><span>商品与库存</span><span>订单与服务</span><span data-login-copy="store">本店经营</span><span data-login-copy="super">全站管理</span></div></div>
+      <a href="/" class="intro-back">← 返回商城首页</a><span class="intro-decoration" aria-hidden="true">✳</span>
+    </section>
+    <section class="auth-card-wrap" aria-labelledby="admin-login-title">
+      <div class="auth-card"><span id="admin-login-eyebrow" class="eyebrow">STORE MANAGEMENT</span><h2 id="admin-login-title">店铺管理登录</h2><p id="admin-login-description" class="muted">使用已授权的店铺管理员账号，进入店铺管理后台。</p>
+        <p id="admin-login-status" class="admin-login-status" role="status" aria-live="polite">正在检查登录状态…</p>
+        <p id="admin-login-setup-note" class="admin-login-setup-note" hidden>当前尚未配置管理员。请联系系统管理员授予对应管理权限后，再返回此页登录；本页不会创建或提升账号权限。</p>
+        <form id="admin-login-form" aria-busy="true">
+          <fieldset id="admin-login-fields" disabled>
+            <label for="admin-login-phone">手机号<input id="admin-login-phone" name="phone" type="tel" pattern="1[3-9][0-9]{9}" maxlength="11" required autocomplete="username" inputmode="tel" placeholder="请输入管理员手机号"></label>
+            <label for="admin-login-password">密码<input id="admin-login-password" name="password" type="password" minlength="8" maxlength="128" required autocomplete="current-password" placeholder="请输入管理员密码"></label>
+            <label for="admin-login-captcha-code">图形验证码<span class="admin-login-captcha-row"><input id="admin-login-captcha-code" name="captcha_code" autocomplete="off" maxlength="4" minlength="4" required spellcheck="false" placeholder="输入右侧字符"><button id="admin-login-refresh-captcha" type="button" aria-label="刷新图形验证码" title="点击刷新验证码"><img id="admin-login-captcha-image" alt="图形验证码"><span>换一张</span></button></span></label>
+            <input id="admin-login-captcha-id" name="captcha_id" type="hidden">
+            <button id="admin-login-submit" type="submit" class="button primary full" disabled>登录店铺管理</button>
+          </fieldset>
+        </form>
+        <p id="admin-login-error" class="error" role="alert"></p><button id="admin-login-retry" type="button" class="button secondary full" hidden>重新检查登录状态</button>
+        <p id="admin-login-note" class="auth-note">仅限已授权的店铺管理员。普通商城账号无法进入；超级管理员请使用专用入口。</p>
+        <div class="admin-login-links"><a id="admin-login-alternate" href="/admin/super-login">超级管理员登录 ↗</a><a href="/">返回商城</a></div>
+      </div><span class="auth-footer">HEIMA MALL · 认真做好每一件小事</span>
+    </section>
+  </main>
+  <noscript><div class="admin-login-noscript">请启用 JavaScript 后使用图形验证码登录。<a href="/">返回商城</a></div></noscript>
+</body>
+</html>

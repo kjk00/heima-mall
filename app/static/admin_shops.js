@@ -9,12 +9,12 @@
   async function load(){
     const seq=++s.sequence;$('#admin-refresh').disabled=true;
     try {
-      const data=await api('/admin/stores?'+new URLSearchParams({page:s.page,q:s.q,status:s.status}));
+      const data=await api('/admin/stores?'+new URLSearchParams({page:s.page,q:s.q,status:s.status,...(window.MallPreferences?{page_size:window.MallPreferences.get().catalog_page_size}:{})}));
       if(seq!==s.sequence||state.section!=='stores'||!state.user)return;
       const pages=Math.max(1,Math.ceil(data.total/data.page_size));if(s.page>pages){s.page=pages;await load();return;}
       $('#stores-extra').innerHTML=data.items.map(store=>`<article class="feature-card store-admin-card"><div class="feature-toolbar"><h3>${e(store.name)}</h3><span class="status ${store.is_active?'active':'inactive'}">${store.is_active?'营业中':'暂停营业'}</span></div><p class="extra-content-text">${e(store.description||'暂无介绍')}</p><p class="muted">客服电话：${e(store.phone||'未填写')} · 本店满 ¥${money(store.free_shipping_threshold)} 包邮 · 运费 ¥${money(store.shipping_fee)}</p><div class="store-statistics"><span>商品 <b>${store.products}</b>（上架 ${store.active_products}）</span><span>订单 <b>${store.orders}</b></span><span>净实付 <b>¥${money(store.revenue)}</b></span></div><div class="feature-actions"><button class="button primary" data-store-action="edit" data-id="${store.id}">编辑店铺</button><button class="button secondary" data-store-action="status" data-id="${store.id}">${store.is_active?'暂停营业':'恢复营业'}</button><button class="button secondary" data-store-action="products" data-id="${store.id}">店铺商品</button><button class="button secondary" data-store-action="orders" data-id="${store.id}">店铺订单</button><button class="button secondary" data-store-action="support" data-id="${store.id}">客服会话</button></div></article>`).join('')||'<p class="feature-empty">没有符合条件的店铺。</p>';
       $('#stores-extra').insertAdjacentHTML('beforeend',`<div class="table-pagination"><span>共 ${data.total} 家店铺 · ${data.page} / ${pages}</span><button class="button secondary" data-store-action="page" data-page="${data.page-1}" ${data.page<=1?'disabled':''}>上一页</button><button class="button secondary" data-store-action="page" data-page="${data.page+1}" ${data.page>=pages?'disabled':''}>下一页</button></div>`);
-      $('#last-refreshed').textContent=`更新于 ${new Date().toLocaleTimeString('zh-CN')}`;
+      $('#last-refreshed').textContent=`更新于 ${window.MallPreferences ? date(new Date()) : new Date().toLocaleTimeString('zh-CN')}`;
     }catch(err){if(seq===s.sequence&&state.section==='stores')$('#stores-extra').innerHTML=`<p class="error">${e(friendlyError(err))}</p><button class="button secondary" data-store-action="refresh">重新加载</button>`;}
     finally{if(seq===s.sequence)$('#admin-refresh').disabled=false;}
   }
@@ -60,5 +60,5 @@
   filter.addEventListener('submit',event=>{event.preventDefault();apply();});
   filter.elements.status.addEventListener('change',apply);
   filter.elements.q.addEventListener('search',apply);
-  window.adminFeatures={...base,handles:section=>section==='stores'||base.handles(section),load:()=>state.section==='stores'?load():base.load()};
+  window.adminFeatures={...base,resetPreferencePages:()=>{s.page=1;base.resetPreferencePages?.();},handles:section=>section==='stores'||base.handles(section),load:()=>state.section==='stores'?load():base.load()};
 })();

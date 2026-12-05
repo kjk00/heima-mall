@@ -15,7 +15,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-from app import admin, logic, features, shops, photo_search, auth_mvp
+from app import admin, logic, photo_search, auth_mvp
+from app.sessions import SessionStore
+from app.modules import MODULES
 from app.database import Database
 from app.cache import CatalogCache
 from app.config import load_environment
@@ -68,6 +70,7 @@ class MallApplication:
         )
         self.state.database.initialize()
         self.state.catalog_cache = CatalogCache.from_environment(self.state.database.path)
+        self.state.session_store = SessionStore.from_environment(self.state.database.path)
         self.state.search_engine = SearchEngine.from_environment(self.state.database.path)
         self.state.media_root = self.state.database.path.parent / 'uploads'
         self.state.storage = ObjectStorage.from_environment(self.state.media_root)
@@ -86,9 +89,14 @@ class MallApplication:
             if path.startswith('/api/') and method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
                 self.protect_request(environ)
             public_page = re.fullmatch(r'/(?:products|stores)/[1-9]\d{0,18}/?',path)
-            if (path in {'/', '/docs', '/admin', '/admin/'} or public_page) and method in {'GET', 'HEAD'}:
-                filename = 'index.html' if path == '/' or public_page else 'docs.html' if path == '/docs' else 'admin.html'
+            login_pages = {'/admin/login': 'store', '/admin/login/': 'store',
+                           '/admin/super-login': 'super', '/admin/super-login/': 'super'}
+            if (path in {'/', '/docs', '/admin', '/admin/'} or path in login_pages or public_page) and method in {'GET', 'HEAD'}:
+                filename = ('admin_login.html' if path in login_pages else 'index.html'
+                            if path == '/' or public_page else 'docs.html' if path == '/docs' else 'admin.html')
                 body = (ROOT / 'app' / 'templates' / filename).read_bytes()
+                if path in login_pages:
+                    body = body.replace(b'{{ login_scope }}', login_pages[path].encode('ascii'))
                 mime = 'text/html; charset=utf-8'
             elif path.startswith('/static/') and method in {'GET', 'HEAD'}:
                 static_root = (ROOT / 'app' / 'static').resolve()
@@ -179,7 +187,8 @@ class MallApplication:
                     raise MallError(422, '请求正文必须为 JSON 对象')
                 arguments['payload'] = route.model(**payload)
             try:
-                query = parse_qs(environ.get('QUERY_STRING', ''), max_num_fields=20)
+                query = parse_qs(environ.get('QUERY_STRING', ''), max_num_fields=20,
+                                 keep_blank_values=route.operation in {'notifications','admin_dashboard'})
             except ValueError:
                 raise MallError(422, '查询参数过多')
             if route.operation in {'products', 'orders'}:
@@ -198,7 +207,9 @@ class MallApplication:
                     raise MallError(422, '排序方式不正确')
             if route.operation in {'admin_products', 'admin_orders', 'admin_users'}:
                 arguments.update(admin.query_arguments(query, route.operation))
-            module = {'shops': shops, 'features': features, 'photo_search': photo_search, 'auth_mvp': auth_mvp}.get(route.module)
+            if route.operation == 'admin_dashboard':
+                arguments['timezone_name'] = text(query.get('timezone_name',['Asia/Shanghai'])[0], '统计时区', 1, 64)
+            module = MODULES.get(route.module)
             target = module or (self.state.commerce if route.operation in Commerce.OPERATIONS
                                 else admin if route.operation.startswith('admin_') else logic)
             handler = getattr(target, route.operation)
@@ -212,6 +223,9 @@ class MallApplication:
                     arguments['status']=query.get('status',['all'])[0]
                 for key,default,minimum,maximum in [('page',1,1,2**31-1),('page_size',10,1,50),('after_id',0,0,2**63-1),('before_id',0,0,2**63-1)]:
                     if key in parameters: arguments[key]=number(int(query.get(key,[str(parameters[key].default)])[0]),key,minimum,maximum)
+                for key, maximum in (('stock_threshold',1_000_000),('order_min_total',100_000_000)):
+                    if key in parameters:
+                        arguments[key]=number(int(query.get(key,[str(parameters[key].default)])[0]),key,0,maximum)
                 if 'kind' in parameters:
                     arguments['kind']=query.get('kind',['comments'])[0]
                     if arguments['kind'] not in {'comments','reviews'}: raise MallError(422,'评论类型不正确')

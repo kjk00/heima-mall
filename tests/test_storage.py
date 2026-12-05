@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from app import storage
+from app.errors import MallError
 
 
 class MemoryPrimary:
@@ -97,7 +98,12 @@ class MinioRecoveryTests(unittest.TestCase):
         for timestamp, attempts in ((100.0, 1), (104.99, 1), (105.0, 2), (109.99, 2), (110.0, 3)):
             self.clock.return_value = timestamp
             for _ in range(5):
-                instance.get('missing.png')
+                if attempts < 3:
+                    with self.assertRaises(MallError) as failure:
+                        instance.get('missing.png')
+                    self.assertEqual(failure.exception.status_code, 503)
+                else:
+                    self.assertIsNone(instance.get('missing.png'))
             self.assertEqual(self.factory.call_count, attempts)
         self.assertIs(instance.primary, self.primary)
 
@@ -116,7 +122,7 @@ class MinioRecoveryTests(unittest.TestCase):
             self.clock.return_value = 105.0
             self.assertEqual(instance.get('remote.png'), b'remote image')
         self.factory.assert_called_with('storage.invalid:9000', 'test-access', 'test-secret',
-                                        'test-bucket', secure=True)
+                                        'test-bucket', secure=True, connect_timeout=1.0, read_timeout=2.0)
 
     def test_concurrent_requests_create_only_one_replacement_client(self):
         started, release = threading.Event(), threading.Event()

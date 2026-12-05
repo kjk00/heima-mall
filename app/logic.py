@@ -10,7 +10,84 @@ from app.security import SESSION_SECONDS, create_session, hash_password_async, t
 from app.request_client import client_host
 
 COOKIE = 'heima_session'
+ADMIN_COOKIES = {'store': 'heima_store_session', 'super': 'heima_super_session'}
 CAPTCHA_SECONDS = 300
+
+def request_admin_scope(request):
+    scope = request.headers.get('x-admin-scope')
+    if scope is not None and scope not in ADMIN_COOKIES:
+        raise HTTPException(400, '后台登录范围无效')
+    return scope
+
+def require_admin_scope(user, scope):
+    from app.admin import require_admin
+    require_admin(user)
+    if scope == 'super' and not user['is_super_admin']:
+        raise HTTPException(403, '该账号没有超级管理员权限，请使用店铺管理登录入口')
+    if scope == 'store' and user['is_super_admin']:
+        raise HTTPException(403, '该账号为超级管理员，请使用超级管理员登录入口')
+    return user
+
+async def create_login_session(connection, user_id, scope=None):
+    token = await create_session(connection, user_id)
+    if scope is not None:
+        await connection.execute(
+            "UPDATE sessions SET client=? WHERE token_hash=? AND kind='legacy'",
+            ('admin-' + scope, token_hash(token)))
+    return token
+
+async def session_cache(request, operation, *arguments):
+    """Redis is disposable; only the database can grant or revoke a session."""
+    store = getattr(request.app.state, 'session_store', None) if request is not None else None
+    if store is None:
+        return None
+    try:
+        return await getattr(store, operation)(*arguments)
+    except (ConnectionError, TimeoutError, OSError):
+        return None
+
+async def login_session_metadata(connection, token):
+    """Capture the final realm and deadline inside the creation transaction."""
+    row = (await connection.execute(
+        "SELECT user_id,client,expires_at FROM sessions WHERE token_hash=? AND kind='legacy' AND expires_at>?",
+        (token_hash(token), int(time.time())))).fetchone()
+    return dict(row) if row else None
+
+async def publish_session(request, token, metadata):
+    # No new database work after commit: a cache failure must not turn a
+    # completed registration or password change into an apparent failure.
+    if metadata is not None:
+        await session_cache(request, 'put', token_hash(token), metadata)
+
+async def legacy_user(request, connection, token, scope=None):
+    if not token:
+        return None
+    digest = token_hash(token)
+    cached = await session_cache(request, 'get', digest)
+    clause = 's.client=?' if scope is not None else "s.client NOT IN ('admin-store','admin-super')"
+    parameters = (digest, 'admin-' + scope) if scope is not None else (digest,)
+    row = (await connection.execute(
+        "SELECT u.id,u.name,u.phone,u.role,u.is_active,u.notify_support,u.store_id,u.is_super_admin,"
+        "s.client AS session_client,s.expires_at AS session_expires_at FROM sessions s "
+        "JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.kind='legacy' AND " + clause + " AND s.expires_at>?",
+        (*parameters, int(time.time())))).fetchone()
+    if row is None:
+        # A wrong-scope cookie must not evict another realm's valid cached session.
+        if isinstance(cached, dict) and ((scope is not None and cached.get('client') == 'admin-' + scope)
+                or (scope is None and cached.get('client') not in ('admin-store','admin-super'))):
+            await session_cache(request, 'delete', digest)
+        return None
+    user = dict(row)
+    metadata = {'user_id': user['id'], 'client': user.pop('session_client'),
+                'expires_at': user.pop('session_expires_at')}
+    if not user['is_active']:
+        await session_cache(request, 'delete', digest)
+        raise HTTPException(403, '账号已停用，请联系管理员')
+    if scope is not None:
+        require_admin_scope(user, scope)
+    if cached != metadata:
+        await session_cache(request, 'put', digest, metadata)
+    return user
 
 async def login_captcha(request, connection):
     attempts = request.app.state.captcha_attempts
@@ -42,23 +119,28 @@ async def consume_captcha(connection, payload):
         raise HTTPException(400, '验证码不正确或已过期，请点击图片刷新后重试')
 
 async def current_user(request, connection):
+    scope = request_admin_scope(request)
+    if scope is not None:
+        user = await legacy_user(request, connection, request.cookies.get(ADMIN_COOKIES[scope]), scope)
+        if user is not None:
+            return user
+        raise HTTPException(401, '请先登录，再继续操作')
     from app.auth_mvp import jwt_user
     jwt_identity = await jwt_user(request, connection)
     if jwt_identity is not None:
         return jwt_identity
-    token = request.cookies.get(COOKIE)
-    if token:
-        user = (await connection.execute("SELECT u.id,u.name,u.phone,u.role,u.is_active,u.notify_support,u.store_id,u.is_super_admin FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.kind='legacy' AND s.expires_at>?", (token_hash(token), int(time.time())))).fetchone()
-        if user:
-            if not user['is_active']:
-                raise HTTPException(403, '账号已停用，请联系管理员')
-            return dict(user)
+    user = await legacy_user(request, connection, request.cookies.get(COOKIE))
+    if user is not None:
+        return user
     raise HTTPException(401, '请先登录，再继续操作')
 
-def session_cookie(response, token):
-    from app.auth_mvp import clear_tokens
-    clear_tokens(response)
-    response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True, secure=os.getenv('COOKIE_SECURE') == '1', samesite='lax', path='/')
+def session_cookie(response, token, scope=None):
+    if scope is None:
+        from app.auth_mvp import clear_tokens
+        clear_tokens(response)
+    response.set_cookie(ADMIN_COOKIES[scope] if scope is not None else COOKIE, token,
+        max_age=SESSION_SECONDS, httponly=True, secure=os.getenv('COOKIE_SECURE') == '1',
+        samesite='lax', path='/')
 
 async def cart_data(connection, user_id, store_id=None):
     from app.shops import product_data_many
@@ -170,18 +252,26 @@ async def product(product_id, connection):
         raise HTTPException(404, '商品不存在')
     return (await product_detail(row,connection))
 
-async def register(payload, response, connection):
+async def register(payload, response, connection, request=None):
     password = (await hash_password_async(payload.password))
     try:
         async with transaction(connection):
             result = (await connection.execute('INSERT INTO users(phone,name,password_hash) VALUES (?,?,?)', (payload.phone, payload.name, password)))
             token = (await create_session(connection, result.lastrowid))
+            metadata = await login_session_metadata(connection, token)
     except sqlite3.IntegrityError:
         raise HTTPException(409, '该手机号已注册，请直接登录')
+    await publish_session(request, token, metadata)
     session_cookie(response, token)
     return {'id': result.lastrowid, 'name': payload.name, 'phone': payload.phone, 'role': 'customer', 'is_active': 1}
 
-async def login(payload, response, request, connection, admin_only=False):
+async def login(payload, response, request, connection, admin_only=False, admin_scope=None):
+    if admin_scope not in {None, 'store', 'super'}:
+        raise ValueError('管理员登录范围无效')
+    requested_scope = request_admin_scope(request)
+    if admin_scope is not None and requested_scope not in {None, admin_scope}:
+        raise HTTPException(400, '后台登录范围与入口不一致')
+    admin_scope = admin_scope or requested_scope
     attempts = request.app.state.login_attempts
     now = time.monotonic()
     key = client_host(request)
@@ -205,24 +295,44 @@ async def login(payload, response, request, connection, admin_only=False):
             raise HTTPException(401, '手机号或密码不正确')
         if not current['is_active']:
             raise HTTPException(403, '账号已停用，请联系管理员')
-        if admin_only:
+        if admin_only or admin_scope is not None:
             from app.admin import require_admin
             if current['role'] != 'admin':
                 raise HTTPException(403, '该账号没有后台管理权限')
             require_admin(dict(current))
-        token = await create_session(connection, current['id'])
-    session_cookie(response, token)
+            if admin_scope is not None:
+                require_admin_scope(dict(current), admin_scope)
+        token = await create_login_session(connection, current['id'], admin_scope)
+        from app.notifications import record_login
+        await record_login(current['id'], request, connection)
+        metadata = await login_session_metadata(connection, token)
+    await publish_session(request, token, metadata)
+    session_cookie(response, token, admin_scope)
     return {key: current[key] for key in ('id','name','phone','role','is_active','store_id','is_super_admin')}
 
 def me(user):
     return user
 
 async def logout(request, response, connection):
+    scope = request_admin_scope(request)
+    if scope is not None:
+        token = request.cookies.get(ADMIN_COOKIES[scope])
+        if token:
+            deleted = await connection.execute(
+                "DELETE FROM sessions WHERE token_hash=? AND kind='legacy' AND client=?",
+                (token_hash(token), 'admin-' + scope))
+            if deleted.rowcount:
+                await session_cache(request, 'delete', token_hash(token))
+        response.delete_cookie(ADMIN_COOKIES[scope], path='/',
+            secure=os.getenv('COOKIE_SECURE') == '1')
+        return {'message': '已退出登录'}
     from app.auth_mvp import revoke_session
     await revoke_session(request, response, connection)
     token = request.cookies.get(COOKIE)
     if token:
-        (await connection.execute("DELETE FROM sessions WHERE token_hash=? AND kind='legacy'", (token_hash(token),)))
+        deleted = await connection.execute("DELETE FROM sessions WHERE token_hash=? AND kind='legacy' AND client NOT IN ('admin-store','admin-super')", (token_hash(token),))
+        if deleted.rowcount:
+            await session_cache(request, 'delete', token_hash(token))
     response.delete_cookie(COOKIE, path='/')
     return {'message': '已退出登录'}
 
@@ -242,3 +352,14 @@ async def orders(user, connection, page=1, page_size=10):
 async def order(order_id, user, connection):
     await expire_order(connection, order_id, user['id'])
     return (await order_data(connection, order_id, user['id']))
+
+
+async def order_by_idempotency(key, user, connection):
+    """Recover a lost checkout response; keys never grant access to an order."""
+    from app.schemas import text
+    key = text(key, '幂等键', 16, 80, r'[a-zA-Z0-9_-]+')
+    row = (await connection.execute('SELECT id FROM orders WHERE user_id=? AND idempotency_key=?',
+                                   (user['id'], key))).fetchone()
+    if not row:
+        raise HTTPException(404, '暂未查询到本次订单，请保留原下单标识稍后确认')
+    return await order(row['id'], user, connection)

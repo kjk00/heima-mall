@@ -191,7 +191,11 @@ class AdminIntegrationTests(unittest.TestCase):
         self.assertIn(('Content-Type', 'image/png'), public_image['headers'])
         repeated = self.manager.post('/api/admin/images', {'filename': 'same.png', 'data_base64': PNG})
         self.assertEqual(repeated['json']['image'], image)
-        self.assertEqual(len(list(self.app.state.media_root.iterdir())), 1)
+        media_files = [path for path in self.app.state.media_root.iterdir()
+                       if path.is_file() and not path.name.startswith('.')]
+        self.assertEqual(len(media_files), 1)
+        self.assertEqual(media_files[0].name, image.removeprefix('/media/'))
+        self.assertEqual(media_files[0].read_bytes(), base64.b64decode(PNG))
         self.assertEqual(self.customer.get('/media/../../app/database.py')['status'], 404)
 
     def test_image_upload_rejects_svg_invalid_encoding_and_large_images(self):

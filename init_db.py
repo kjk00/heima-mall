@@ -2,7 +2,6 @@
 """
 Initialize the database with schema and seed data
 """
-import os
 import sys
 from pathlib import Path
 
@@ -11,16 +10,11 @@ project_root = Path(__file__).resolve().parent
 sys.path.insert(0, str(project_root))
 
 from app.mysql import MySQLDatabase
-from app.seed import PRODUCTS
+from app.config import load_environment
 
 def main():
-    # Set environment variables for MySQL connection
-    os.environ['MYSQL_HOST'] = '127.0.0.1'
-    os.environ['MYSQL_PORT'] = '3306'
-    os.environ['MYSQL_DATABASE'] = 'heima_mall'
-    os.environ['MYSQL_USER'] = 'root'
-    # Set password from environment variable for security
-    os.environ['MYSQL_PASSWORD'] = os.getenv('MYSQL_PASSWORD', '123456')
+    # Use operator-managed settings, without a built-in database password.
+    load_environment()
 
     # Create database instance
     db = MySQLDatabase()
@@ -36,7 +30,7 @@ def main():
     # Show all tables
     with db.connection() as conn:
         result = conn.execute("SHOW TABLES")
-        tables = [row['Tables_in_heima_mall'] for row in result.fetchall()]
+        tables = [row[0] for row in result.fetchall()]
         for table in tables:
             print(f"  - {table}")
 

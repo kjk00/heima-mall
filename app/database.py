@@ -6,6 +6,17 @@ from pathlib import Path
 from app.refund_status import REFUND_STATUS_BACKFILL, REFUND_STATUS_VALUES
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS system_settings (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    site_name TEXT NOT NULL CHECK(length(site_name) BETWEEN 1 AND 60),
+    announcement TEXT NOT NULL CHECK(length(announcement)<=120),
+    catalog_page_size INTEGER NOT NULL CHECK(catalog_page_size IN (12,24,36,48)),
+    footer_text TEXT NOT NULL CHECK(length(footer_text)<=200),
+    language TEXT NOT NULL DEFAULT 'zh-CN' CHECK(language IN ('zh-CN','en-US')) ,
+    version INTEGER NOT NULL DEFAULT 1 CHECK(version>=1),
+    updated_at TEXT NOT NULL,
+    updated_by INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS catalog_cache_state (
     id INTEGER PRIMARY KEY CHECK(id=1), generation TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 0
@@ -31,6 +42,17 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS login_events (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+    source_hash TEXT NOT NULL, is_new_source INTEGER NOT NULL CHECK(is_new_source IN (0,1)),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS login_events_user ON login_events(user_id,created_at);
+CREATE INDEX IF NOT EXISTS login_events_source ON login_events(user_id,source_hash);
+CREATE TABLE IF NOT EXISTS notification_reads (
+    user_id INTEGER NOT NULL REFERENCES users(id), notification_id TEXT NOT NULL, read_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,notification_id)
+);
 CREATE TABLE IF NOT EXISTS credentials (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
     provider TEXT NOT NULL CHECK(provider IN ('phone','wechat')),
@@ -147,6 +169,8 @@ CREATE INDEX IF NOT EXISTS comment_product ON comments(product_id,is_visible,id)
 
 # Additive migrations preserve existing accounts, carts, orders, and inventory.
 MIGRATIONS = {
+    'system_settings': {'language': "TEXT NOT NULL DEFAULT 'zh-CN' CHECK(language IN ('zh-CN','en-US'))",
+                       'updated_by': 'INTEGER NOT NULL DEFAULT 0'},
     'sessions': {
         'kind': "TEXT NOT NULL DEFAULT 'legacy'",
         'refresh_hash': "TEXT NOT NULL DEFAULT ''",

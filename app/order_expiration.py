@@ -88,16 +88,21 @@ async def expire_orders_once(database):
         return await expire_due_orders(connection)
 
 
-async def run_order_expiration(database, interval=None):
+async def run_order_expiration(database, interval=None, health=None):
     interval = SWEEP_INTERVAL_SECONDS if interval is None else interval
     wait = interval
     while True:
         await asyncio.sleep(wait)
         wait = interval
         try:
-            if await expire_orders_once(database) >= 100:
+            expired = await expire_orders_once(database)
+            if health is not None:
+                health.success('order_expiration', expired=expired, more_due=expired >= 100)
+            if expired >= 100:
                 wait = 0
         except Exception:
+            if health is not None:
+                health.failure('order_expiration')
             logger.warning('订单过期清理暂时失败，将在下一轮重试')
 
 

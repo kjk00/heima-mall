@@ -5,6 +5,7 @@ Simple simulation of mass purchase
 import os
 import sys
 import random
+import secrets
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +19,7 @@ load_environment()
 
 
 from app.mysql import MySQLDatabase
+from app.security import hash_password
 
 def main():
     print("=== 增加商品库存和测试数据 ===\n")
@@ -80,7 +82,7 @@ def main():
                     'id': i,
                     'phone': phone,
                     'name': f'测试用户{i}',
-                    'password_hash': 'test123',
+                    'password_hash': hash_password(secrets.token_urlsafe(48)),
                     'created_at': datetime.now().strftime('?Y-?m-?dT?H:?i:?sZ'),
                     'role': 'customer',
                     'is_active': 1,

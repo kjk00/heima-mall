@@ -9,13 +9,17 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE_TESTS = (
+    'test_admin_login.js',
     'test_admin_permissions.js',
     'test_auth_mvp_browser.js',
     'test_auth_mvp_independent_browser.js',
+    'test_frontend_fallbacks.js',
     'test_order_expiration.js',
     'test_pages.js',
+    'test_personal_preferences.js',
     'test_photo_crop.js',
     'test_photo_search.js',
+    'test_system_settings.js',
 )
 REAL_BROWSER_TESTS = {
     'test_photo_crop_browser.js': 'tests/test_photo_crop_browser.py::PhotoCropRealBrowserTests',

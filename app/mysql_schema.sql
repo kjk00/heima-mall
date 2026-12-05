@@ -2,6 +2,24 @@
 
 CREATE TABLE IF NOT EXISTS mall_transaction_guard (id BIGINT PRIMARY KEY) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS `system_settings` (
+    `id` BIGINT NOT NULL,
+    `site_name` VARCHAR(60) NOT NULL,
+    `announcement` VARCHAR(120) NOT NULL,
+    `catalog_page_size` BIGINT NOT NULL,
+    `footer_text` VARCHAR(200) NOT NULL,
+    `language` VARCHAR(10) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'zh-CN',
+    `version` BIGINT NOT NULL DEFAULT 1,
+    `updated_at` VARCHAR(32) NOT NULL,
+    `updated_by` BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (`id`),
+    CHECK (id=1),
+    CHECK (CHAR_LENGTH(site_name)>=1),
+    CHECK (catalog_page_size IN (12,24,36,48)),
+    CHECK (language IN ('zh-CN','en-US')),
+    CHECK (version>=1)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE IF NOT EXISTS `catalog_cache_state` (
     `id` BIGINT NOT NULL,
     `generation` VARCHAR(32) NOT NULL,
@@ -61,6 +79,26 @@ CREATE TABLE IF NOT EXISTS `sessions` (
     `client` VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
     PRIMARY KEY (`token_hash`),
     KEY `sessions_user` (`user_id`),
+    FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS `login_events` (
+    `id` VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    `user_id` BIGINT NOT NULL,
+    `source_hash` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `is_new_source` BIGINT NOT NULL,
+    `created_at` VARCHAR(20) NOT NULL,
+    KEY `login_events_user` (`user_id`,`created_at`),
+    KEY `login_events_source` (`user_id`,`source_hash`),
+    FOREIGN KEY (`user_id`) REFERENCES `users` (`id`),
+    CHECK (is_new_source IN (0,1))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS `notification_reads` (
+    `user_id` BIGINT NOT NULL,
+    `notification_id` VARCHAR(160) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `read_at` VARCHAR(20) NOT NULL,
+    PRIMARY KEY (`user_id`,`notification_id`),
     FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 

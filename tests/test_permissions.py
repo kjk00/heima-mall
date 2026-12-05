@@ -185,22 +185,30 @@ class AdminPermissionTests(unittest.TestCase):
 
     def test_random_generation_preserves_existing_accounts_and_permissions(self):
         output = Path(self.directory.name) / 'accounts.md'
+        passwords = {}
+        def password_provider(store):
+            passwords[store['id']] = f"fixture-password-for-store-{store['id']}"
+            return passwords[store['id']]
         with self.app.state.database.connection() as connection:
             before = [tuple(r) for r in connection.execute('SELECT id,password_hash,store_id,is_super_admin FROM users ORDER BY id')]
             expected = connection.execute('SELECT COUNT(*) FROM stores').fetchone()[0]-2
-            self.assertEqual(generate_store_admins(connection,output),expected)
+            self.assertEqual(generate_store_admins(connection,output,password_provider=password_provider),expected)
             after = [tuple(r) for r in connection.execute('SELECT id,password_hash,store_id,is_super_admin FROM users WHERE id<=? ORDER BY id',(len(before),))]
             self.assertEqual(before,after)
             self.assertEqual(generate_store_admins(connection,output),0)
             self.assertEqual(connection.execute("SELECT COUNT(DISTINCT store_id) FROM users WHERE role='admin' AND is_super_admin=0").fetchone()[0],expected+2)
         self.assertEqual(os.stat(output).st_mode & 0o777,0o600)
+        verified = 0
         for line in output.read_text().splitlines()[4:]:
             fields = [value.strip() for value in line.split('|')]
-            if len(fields)!=7 or not fields[1].isdigit():
+            if len(fields)!=6 or not fields[1].isdigit():
                 continue
             client = Client(self.app)
-            self.ok(client.login(fields[4],fields[5],admin=True))
+            self.ok(client.login(fields[4],passwords[int(fields[1])],admin=True))
             self.assertEqual(self.ok(client.get('/api/admin/auth/me'))['store_id'],int(fields[1]))
+            verified += 1
+        self.assertEqual(verified, expected)
+        self.assertTrue(all(password not in output.read_text() for password in passwords.values()))
 
     def test_legacy_platform_admin_upgrade_preserves_passwords_and_data(self):
         order = self.order(1)

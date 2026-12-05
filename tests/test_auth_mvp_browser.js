@@ -18,13 +18,15 @@ function harness(fetch) {
     return elements.get(key);
   };
   const context = vm.createContext({
-    fetch, URL, state: {authOptions: {jwt: true}},
+    fetch, URL, state: {authOptions: {jwt: true}, systemSettings: {language: 'zh-CN'}},
     window: {mallFeatures: {reset() {}}},
-    document: {querySelectorAll() { return []; }, querySelector: element},
+    document: {querySelectorAll() { return []; }, querySelector: element, addEventListener(){}},
     $: element, applyCart() {}, closeDialog() {}, refreshCaptcha() {},
     history: {replaceState() {}}, publishShopChange() {}, updateAccount() {}, toast() {}, requestLogin() {}, friendlyError: e => e.message,
-    setInterval() { return 1; }, clearInterval() {},
+    setInterval() { return 1; }, clearInterval() {}, setTimeout(){return 0;},clearTimeout(){},
   });
+  vm.runInContext(source.match(/^const language = .*;$/m)[0] + '\n' + functionSource('updateAuthLanguageUI'), context);
+  vm.runInContext(fs.readFileSync('app/static/request.js','utf8'), context);
   vm.runInContext('let authRefreshPromise = null;\n' + functionSource('api'), context);
   return {context, element};
 }

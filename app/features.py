@@ -7,7 +7,7 @@ from app import logic
 from app.admin import admin_order, require_admin, scope_clause, store_scope
 from app.async_contract import transaction
 from app.errors import MallError
-from app.security import hash_password_async, verify_password_async, create_session
+from app.security import hash_password_async, verify_password_async, token_hash
 
 
 def now():
@@ -81,15 +81,21 @@ async def update_settings(payload,user,connection):
     return (await settings(user,connection))
 
 
-async def change_password(payload,user,response,connection):
+async def change_password(payload,user,response,connection,request):
+    scope = logic.request_admin_scope(request)
     async with transaction(connection):
         await connection.lock_user(user['id'])
         row = (await connection.execute('SELECT password_hash FROM users WHERE id=?',(user['id'],))).fetchone()
         if not (await verify_password_async(payload.old_password,row['password_hash'])): raise MallError(400,'原密码不正确')
         (await connection.execute('UPDATE users SET password_hash=? WHERE id=?',((await hash_password_async(payload.new_password)),user['id'])))
         (await connection.execute('DELETE FROM sessions WHERE user_id=?',(user['id'],)))
-        token = (await create_session(connection,user['id']))
-    logic.session_cookie(response,token)
+        token = (await logic.create_login_session(connection,user['id'],scope))
+        metadata = await logic.login_session_metadata(connection, token)
+    previous = request.cookies.get(logic.ADMIN_COOKIES[scope] if scope is not None else logic.COOKIE)
+    if previous:
+        await logic.session_cache(request, 'delete', token_hash(previous))
+    await logic.publish_session(request, token, metadata)
+    logic.session_cookie(response,token,scope)
     return {'message':'密码已修改，其他设备已退出登录'}
 
 

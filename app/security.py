@@ -1,25 +1,45 @@
 import hashlib
 import hmac
 import secrets
+import re
 import time
 import asyncio
 
 SESSION_SECONDS = 7 * 24 * 60 * 60
+PASSWORD_ITERATIONS = 600_000
 
 
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 600_000).hex()
-    return f'pbkdf2_sha256$600000${salt}${digest}'
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), PASSWORD_ITERATIONS).hex()
+    return f'pbkdf2_sha256${PASSWORD_ITERATIONS}${salt}${digest}'
+
+
+def password_hash_parameters(encoded):
+    """Parse supported verifiers without deriving or exposing a password."""
+    try:
+        algorithm, rounds, salt, expected = encoded.split('$')
+        rounds = int(rounds)
+        if (algorithm != 'pbkdf2_sha256' or not salt
+                or re.fullmatch(r'[0-9a-f]{64}', expected) is None
+                or not 1 <= rounds <= 10_000_000):
+            return None
+        return rounds, salt, expected
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def is_password_hash(encoded):
+    """Check the stored verifier format; never interpret plaintext as a hash."""
+    return password_hash_parameters(encoded) is not None
 
 
 def verify_password(password: str, encoded: str) -> bool:
     try:
-        algorithm, rounds, salt, expected = encoded.split('$')
-        rounds = int(rounds)
-        if (algorithm != 'pbkdf2_sha256' or not salt or len(expected) != 64
-                or not 1 <= rounds <= 10_000_000):
+        parameters = password_hash_parameters(encoded)
+        if parameters is None:
             return False
+        rounds, salt, expected = parameters
         actual = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), rounds).hex()
         return hmac.compare_digest(actual, expected)
     except (ValueError, TypeError, AttributeError, OverflowError):

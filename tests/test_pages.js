@@ -17,15 +17,19 @@ function memoryStorage(){
   return {getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,String(value)),removeItem:key=>values.delete(key)};
 }
 
-function environment(path='/',storage=memoryStorage()) {
+function environment(path='/',storage=memoryStorage(),options={}) {
   const elements=new Map(), documentEvents=new Map(), windowEvents=new Map();
   function element(selector) {
     if(!elements.has(selector)) elements.set(selector, {
-      hidden:['#footer-admin-link','#profile-admin-link'].includes(selector), innerHTML:'', textContent:'', value:'', disabled:false, open:false,
+      id:selector.startsWith('#')&&!selector.includes(' ')?selector.slice(1):'',
+      hidden:['#footer-admin-link','#profile-admin-link','#page-settings-admin-link','#page-settings-values','#page-settings-retry'].includes(selector), innerHTML:'', textContent:'', value:'', disabled:false, open:false,
+      dataset:{}, childNodes:[], children:[],
       style:{}, attributes:{}, listeners:new Map(), classList:{add(){},remove(){},toggle(){}},
       addEventListener(type,fn){listen(this.listeners,type,fn);},
       setAttribute(k,v){this.attributes[k]=v;},removeAttribute(k){delete this.attributes[k];},
-      scrollIntoView(){},close(){this.open=false;},querySelectorAll(){return[];},
+      getAttribute(k){return this.attributes[k]??null;},hasAttribute(k){return k in this.attributes;},
+      scrollIntoView(){},close(){if(!this.open)return;this.open=false;for(const fn of this.listeners.get('close')||[])fn({target:this});},querySelectorAll(){return[];},
+      insertAdjacentHTML(){},focus(){this.focused=true;},
       matches(){return false;},showPopover(){},hidePopover(){},reset(){},showModal(){this.open=true;},
       requestSubmit(){for(const fn of this.listeners.get('submit')||[])fn({preventDefault(){}});},
     });
@@ -34,7 +38,7 @@ function environment(path='/',storage=memoryStorage()) {
   function listen(events,type,fn){if(!events.has(type))events.set(type,[]);events.get(type).push(fn);}
   const location={pathname:path,href:`http://testserver${path}`};
   const entries=[{path,state:null}];let position=0;
-  const requests=[], discussionProducts=[];
+  const requests=[], discussionProducts=[], channels=[];
   const window={location,scrollY:0,addEventListener:(type,fn)=>listen(windowEvents,type,fn),
     scrollTo({top}){this.scrollY=top;},matchMedia:()=>({matches:true}),
     mallFeatures:{async productOpened(p){discussionProducts.push(p.id);},accountChanged(){},reset(){},async loadStores(){}},
@@ -44,13 +48,21 @@ function environment(path='/',storage=memoryStorage()) {
     pushState(state,unused,next){entries.splice(position+1);entries.push({path:next,state:structuredClone(state)});++position;location.pathname=next;location.href=`http://testserver${next}`;},
     back(){if(position){--position;location.pathname=entries[position].path;location.href=`http://testserver${location.pathname}`;env.lastPop=Promise.all(windowEvents.get('popstate').map(fn=>fn()));}},
   };
-  const ctx={window,history,location,document:{title:'黑马商城',body:{style:{}},
-    querySelector:element,getElementById:id=>element('#'+id),querySelectorAll:()=>[],addEventListener:(type,fn)=>listen(documentEvents,type,fn)},
-    URL,URLSearchParams,localStorage:storage,setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,requestAnimationFrame:fn=>fn(),
-    fetch:async url=>{requests.push(url);return env.respond(url);},
+  const documentElement={lang:'zh-CN',attributes:{},setAttribute(k,v){this.attributes[k]=String(v);}};
+  const body={style:{}};if(options.personalMount)body.insertAdjacentHTML=()=>{};
+  const ctx={window,history,location,document:{title:'黑马商城',documentElement,body,
+    querySelector:selector=>selector==='#page-settings-button'&&options.omitPageSettingsButton?null:selector==='dialog[open]'?[...elements.values()].find(item=>item.open)||null:element(selector),
+    getElementById:id=>element('#'+id),querySelectorAll:selector=>selector==='dialog'?[element('#page-settings-dialog')]:selector==='dialog[open]'?[...elements.values()].filter(item=>item.open):[],
+    addEventListener:(type,fn)=>listen(documentEvents,type,fn)},
+    URL,URLSearchParams,crypto:require('node:crypto').webcrypto,TextEncoder,localStorage:storage,setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,requestAnimationFrame:fn=>fn(),
+    fetch:async (url,requestOptions)=>{requests.push(url);return env.respond(url,requestOptions);},
+  };
+  if(options.broadcast)ctx.BroadcastChannel=class {
+    constructor(name){this.name=name;channels.push(this);}
+    postMessage(){}
   };
   element('#catalog-title').innerHTML='全部好物';
-  const env={window,ctx,element,location,history,entries,requests,discussionProducts,lastPop:null,
+  const env={window,ctx,element,location,history,entries,requests,discussionProducts,channels,documentElement,lastPop:null,
     async respond(url){
       const u=new URL(url,'http://testserver');
       if(u.pathname==='/api/auth/options')return response({sms:false,wechat:false,jwt:false});
@@ -67,6 +79,8 @@ function environment(path='/',storage=memoryStorage()) {
       throw new Error(`Unexpected request: ${url}`);
     },
     run(code){return vm.runInContext(code,ctx);},
+    async fire(selector,type){for(const fn of element(selector).listeners.get(type)||[])
+      await fn({preventDefault(){},target:element(selector)});},
     async submit(term){element('#search-input').value=term;element('#search-form').requestSubmit();await new Promise(setImmediate);},
     async focusSearch(){for(const fn of element('#search-input').listeners.get('focus'))await fn();},
     async click(dataset,insideSearch=false){
@@ -76,7 +90,8 @@ function environment(path='/',storage=memoryStorage()) {
     },
   };
   vm.createContext(ctx);
-  for(const script of ['app','pages','search'])vm.runInContext(fs.readFileSync(`app/static/${script}.js`,'utf8'),ctx);
+  if(options.personal)vm.runInContext(fs.readFileSync('app/static/personal_preferences.js','utf8'),ctx);
+  for(const script of ['request','checkout_intent','app','pages','search'])vm.runInContext(fs.readFileSync(`app/static/${script}.js`,'utf8'),ctx);
   env.state=env.run('state');env.pages=window.mallPages;
   return env;
 }
@@ -105,6 +120,33 @@ if(require.main===module)(async()=>{
   auth.resolve(response({id:7,name:'店铺管理员',role:'admin',is_active:1,store_id:2}));await initial;
   assert.equal(permissionPending.element('#footer-admin-link').hidden,false);
   permissionPending.state.user=null;permissionPending.run('updateAccount()');assert.equal(permissionPending.element('#footer-admin-link').hidden,true);
+  // Administrator session broadcasts cannot refresh or replace the public identity.
+  const broadcast=environment('/',memoryStorage(),{broadcast:true}),broadcastRespond=broadcast.respond;
+  broadcast.window.mallFeatures.sync=async()=>{};
+  broadcast.state.user={id:101,name:'商城顾客',role:'customer',is_active:1};
+  const publicUser={id:102,name:'新商城顾客',role:'customer',is_active:1},publicHeaders=[];
+  broadcast.respond=async(url,options)=>{
+    publicHeaders.push(options.headers);
+    if(url==='/api/auth/me')return response(publicUser);
+    if(url==='/api/categories')return response([]);
+    if(url==='/api/system/settings')return response({site_name:'黑马商城',announcement:'',footer_text:'',catalog_page_size:12});
+    if(url==='/api/cart')return response({items:[],count:0,total:0});
+    return broadcastRespond(url);
+  };
+  assert.equal(broadcast.channels.length,1);
+  for(const scope of ['store','super']){
+    await broadcast.channels[0].onmessage({data:{resource:'session',scope}});
+    assert.equal(broadcast.requests.length,0);
+    assert.equal(broadcast.state.user.id,101);
+  }
+  await broadcast.channels[0].onmessage({data:{resource:'session'}});
+  assert.equal(broadcast.state.user.id,102);
+  assert.equal(broadcast.element('#account-label').textContent,'新商城顾客');
+  assert.equal(broadcast.requests.filter(url=>url==='/api/auth/me').length,1);
+  assert.ok(publicHeaders.every(headers=>!Object.keys(headers).some(name=>name.toLowerCase()==='x-admin-scope')));
+  await broadcast.channels[0].onmessage({data:{resource:'products',scope:'store'}});
+  assert.equal(broadcast.requests.filter(url=>url==='/api/auth/me').length,2);
+  assert.equal(broadcast.state.user.id,102);
   const e=environment();await e.pages.initialize();
   e.state.q='耳机';e.window.scrollY=640;
   await e.click({action:'detail',id:'1'});

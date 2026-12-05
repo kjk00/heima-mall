@@ -3,12 +3,17 @@ from dataclasses import MISSING, dataclass, fields
 import inspect
 import re
 from app import schemas
+from app.modules import MODULES
 from app.schemas import (AdminProductInput, AdminProductUpdateInput, CartInput, CheckoutInput,
                          ImageUploadInput, LoginInput, ProductStatusInput, QuantityInput,
                          RegisterInput, ShipmentInput, UserStatusInput)
 
 ORDER_ID_PATTERN = r'^[A-Za-z0-9_-]{1,40}$'
 ORDER_ID_MAX_LENGTH = 40
+SYSTEM_SETTINGS_TEXT_DESCRIPTIONS = {
+    name: f'最多 {limit} 个 Unicode 码点，不接受 Unicode 控制字符（Cc）和格式字符（Cf）。'
+    for name, limit in (('site_name', 60), ('announcement', 120), ('footer_text', 200))
+}
 
 
 def operation_id(method, path):
@@ -46,14 +51,18 @@ ROUTES = [
     Route('DELETE', '/api/cart/{product_id}', 'remove_cart', '移除商品', '购物车', auth=True),
     Route('POST', '/api/orders', 'checkout', '创建订单（幂等）', '订单', CheckoutInput, True, 201),
     Route('GET', '/api/orders', 'orders', '订单列表', '订单', auth=True),
+    Route('GET', '/api/orders/by-idempotency/{key}', 'order_by_idempotency', '按本次下单标识确认订单结果', '订单', auth=True),
     Route('GET', '/api/orders/{order_id}', 'order', '订单详情', '订单', auth=True),
     Route('POST', '/api/orders/{order_id}/pay', 'pay', '演示支付（不扣款）', '订单', auth=True),
     Route('POST', '/api/orders/{order_id}/cancel', 'cancel', '取消未支付订单', '订单', auth=True),
     Route('POST', '/api/orders/{order_id}/receive', 'receive', '确认收货', '订单', auth=True),
     Route('GET', '/api/admin/setup', 'admin_setup_status', '管理员初始化状态', '后台登录'),
     Route('POST', '/api/admin/auth/login', 'admin_login', '管理员登录', '后台登录', LoginInput),
+    Route('POST', '/api/admin/auth/store-login', 'admin_store_login', '店铺管理员登录', '后台登录', LoginInput),
+    Route('POST', '/api/admin/auth/super-login', 'admin_super_login', '超级管理员登录', '后台登录', LoginInput),
     Route('GET', '/api/admin/auth/me', 'admin_me', '当前管理员', '后台登录', admin=True),
     Route('GET', '/api/admin/dashboard', 'admin_dashboard', '经营概览', '后台管理', admin=True),
+    Route('GET', '/api/admin/diagnostics', 'admin_diagnostics', '运行状态与降级诊断（终端管理员）', '系统', admin=True),
     Route('GET', '/api/admin/options', 'admin_options', '商品分类与图片素材', '后台管理', admin=True),
     Route('GET', '/api/admin/products', 'admin_products', '管理商品列表', '后台商品', admin=True),
     Route('POST', '/api/admin/products', 'admin_create_product', '新增商品', '后台商品', AdminProductInput, status=201, admin=True),
@@ -74,6 +83,11 @@ def feature(method, path, operation, summary, model=None, public=False, staff=Fa
                  model, not public and not staff, admin=staff, module='features')
 
 ROUTES += [
+    Route('GET','/api/notifications','notifications','个人通知中心','通知',auth=True,module='notifications'),
+    Route('POST','/api/notifications/read','read_notifications','标记授权通知已读','通知',schemas.NotificationReadInput,auth=True,module='notifications'),
+    Route('GET','/api/system/settings','system_settings','公开站点设置','系统设置',module='system_settings'),
+    Route('GET','/api/admin/system/settings','admin_system_settings','读取系统设置（终端管理员）','系统设置',admin=True,module='system_settings'),
+    Route('PUT','/api/admin/system/settings','update_system_settings','保存系统设置（终端管理员，乐观锁）','系统设置',schemas.SystemSettingsInput,admin=True,module='system_settings'),
     Route('GET','/api/auth/options','auth_options','可用登录方式','用户',module='auth_mvp'),
     Route('POST','/api/auth/sms/send','sms_send','发送登录短信验证码','用户',schemas.SmsSendInput,module='auth_mvp'),
     Route('POST','/api/auth/sms/login','sms_login','短信验证码登录或注册','用户',schemas.SmsLoginInput,module='auth_mvp'),
@@ -141,6 +155,9 @@ EXAMPLES = {
 }
 EXAMPLES['AdminProductUpdateInput'] = dict(EXAMPLES['AdminProductInput'], version=1)
 EXAMPLES.update({
+    'NotificationReadInput': {'ids':['security:replace-with-event-id']},
+    'SystemSettingsInput': {'site_name':'黑马商城','announcement':'给日常多一点灵感','catalog_page_size':24,
+                            'footer_text':'学习演示项目 · 商品与支付仅用于演示','language':'zh-CN','version':0},
     'StoreInput':{'name':'新店铺','description':'精选好物','phone':'13800138000','shipping_fee':1000,'free_shipping_threshold':19900,'is_active':True},
     'AddressInput': {'recipient':'测试用户','phone':'13800138000','address':'上海市浦东新区测试路100号','label':'家','is_default':True},
     'SettingsInput': {'name':'测试用户','notify_support':True},
@@ -169,14 +186,17 @@ def openapi_document():
         for name in re.findall(r'\{(\w+)\}',route.path):
             if '{' + name + '}' in route.path:
                 schema = ({'type': 'string', 'minLength': 1, 'maxLength': ORDER_ID_MAX_LENGTH, 'pattern': ORDER_ID_PATTERN}
-                          if name == 'order_id' else {'type': 'integer', 'minimum': 1, 'maximum': 2**63 - 1})
+                          if name == 'order_id' else {'type': 'string', 'minLength': 16, 'maxLength': 80,
+                              'pattern': '^[a-zA-Z0-9_-]+$'} if name == 'key'
+                          else {'type': 'integer', 'minimum': 1, 'maximum': 2**63 - 1})
                 parameters.append({'name': name, 'in': 'path', 'required': True, 'schema': schema})
         if route.operation in {'products', 'orders', 'admin_products', 'admin_orders', 'admin_users'}:
             parameters.extend([{'name': 'page', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'default': 1}},
                                {'name': 'page_size', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 50, 'default': 12 if route.operation == 'products' else 10}}])
+        if route.operation == 'admin_dashboard':
+            parameters.append({'name':'timezone_name','in':'query','schema':{'type':'string','minLength':1,'maxLength':64,'default':'Asia/Shanghai'}})
         if route.module:
-            from app import features, shops, photo_search, auth_mvp
-            module = {'shops': shops, 'features': features, 'photo_search': photo_search, 'auth_mvp': auth_mvp}[route.module]
+            module = MODULES[route.module]
             handler_parameters=inspect.signature(getattr(module,route.operation)).parameters
             for key in ('page','page_size'):
                 if key in handler_parameters:
@@ -189,6 +209,10 @@ def openapi_document():
                 parameters.append({'name':'store_id','in':'query','schema':schema})
             if 'q' in handler_parameters:
                 parameters.append({'name':'q','in':'query','schema':{'type':'string','maxLength':100}})
+            for key, maximum in (('stock_threshold', 1_000_000), ('order_min_total', 100_000_000)):
+                if key in handler_parameters:
+                    parameters.append({'name': key, 'in': 'query', 'schema': {
+                        'type': 'integer', 'minimum': 0, 'maximum': maximum, 'default': handler_parameters[key].default}})
             if route.operation=='admin_stores':
                 parameters.append({'name':'status','in':'query','schema':{'type':'string','enum':['all','active','inactive'],'default':'all'}})
         if route.operation in {'products','admin_products','admin_orders'}:
@@ -221,6 +245,18 @@ def openapi_document():
                 else:
                     properties[field.name]['default'] = field.default
             name = route.model.__name__
+            if name == 'NotificationReadInput':
+                properties['ids'] = {'type':'array','minItems':1,'maxItems':100,
+                    'items':{'type':'string','minLength':1,'maxLength':160,'pattern':r'^[A-Za-z0-9_:-]+$'}}
+            if name == 'SystemSettingsInput':
+                properties['site_name'].update(minLength=1, maxLength=60)
+                properties['announcement']['maxLength'] = 120
+                properties['catalog_page_size']['enum'] = [12, 24, 36, 48]
+                properties['footer_text']['maxLength'] = 200
+                properties['language']['enum'] = ['zh-CN', 'en-US']
+                properties['version']['minimum'] = 0
+                for field, description in SYSTEM_SETTINGS_TEXT_DESCRIPTIONS.items():
+                    properties[field]['description'] = description
             schema = {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}
             document['components']['schemas'][name] = schema
             spec['requestBody'] = {'required': True, 'content': {'application/json': {'schema': {'$ref': f'#/components/schemas/{name}'}, 'example': EXAMPLES.get(name,{})}}}
@@ -228,5 +264,27 @@ def openapi_document():
             spec.setdefault('parameters',[]).append({'name':'kind','in':'query','schema':{'type':'string','enum':['comments','reviews'],'default':'comments'}})
         if route.operation in {'support_messages','admin_support_messages'}:
             spec.setdefault('parameters',[]).extend({'name':k,'in':'query','schema':{'type':'integer','minimum':0,'default':0}} for k in ('after_id','before_id'))
+        if route.module == 'system_settings':
+            from app.system_settings import DEFAULT_SETTINGS
+            response_schema = {'type':'object','additionalProperties':False,'required':list(DEFAULT_SETTINGS),
+                'properties': {
+                    'site_name': {'type':'string','minLength':1,'maxLength':60,
+                                  'description':SYSTEM_SETTINGS_TEXT_DESCRIPTIONS['site_name']},
+                    'announcement': {'type':'string','maxLength':120,
+                                     'description':SYSTEM_SETTINGS_TEXT_DESCRIPTIONS['announcement']},
+                    'catalog_page_size': {'type':'integer','enum':[12,24,36,48]},
+                    'footer_text': {'type':'string','maxLength':200,
+                                    'description':SYSTEM_SETTINGS_TEXT_DESCRIPTIONS['footer_text']},
+                    'language': {'type':'string','enum':['zh-CN','en-US']},
+                    'version': {'type':'integer','minimum':0},
+                    'updated_at': {'type':['string','null'],'format':'date-time'},
+                }}
+            document['components']['schemas']['SystemSettings'] = response_schema
+            example = dict(DEFAULT_SETTINGS)
+            if route.method == 'PUT':
+                example.update(version=1, updated_at='2026-12-01T00:00:00Z')
+                spec['responses']['409'] = {'description':'设置版本已变化，请刷新后重试'}
+            spec['responses'][str(route.status)]['content'] = {'application/json':
+                {'schema':{'$ref':'#/components/schemas/SystemSettings'},'example':example}}
         document['paths'].setdefault(route.path, {})[route.method.lower()] = spec
     return document

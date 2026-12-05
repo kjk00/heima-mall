@@ -2,6 +2,7 @@
 import re
 import hashlib
 import json
+import unicodedata
 from dataclasses import dataclass
 from dataclasses import asdict, field
 
@@ -57,6 +58,17 @@ def product_params(value):
         val = text(item.get('value', ''), '参数值', 1, 200)
         result.append({'name': name, 'value': val})
     return result
+
+
+@dataclass
+class NotificationReadInput:
+    ids: list[str]
+    __pydantic_config__ = {'extra': 'forbid'}
+
+    def __post_init__(self):
+        if not isinstance(self.ids, list) or not 1 <= len(self.ids) <= 100:
+            raise ValueError('通知编号须为 1–100 项的数组')
+        self.ids = [text(item, '通知编号', 1, 160, r'[A-Za-z0-9_:-]+', strip=False) for item in self.ids]
 
 
 @dataclass
@@ -170,6 +182,32 @@ class AddressInput:
         self.address = text(self.address,'详细地址',5,200)
         self.label = text(self.label,'地址标签',0,20)
         self.is_default = boolean(self.is_default,'默认地址')
+
+
+@dataclass
+class SystemSettingsInput:
+    site_name: str
+    announcement: str
+    catalog_page_size: int
+    footer_text: str
+    version: int
+    language: str = 'zh-CN'
+    __pydantic_config__ = {'extra': 'forbid'}
+
+    def __post_init__(self):
+        for name, label in (('site_name', '站点名称'), ('announcement', '首页公告'), ('footer_text', '页脚说明')):
+            value = getattr(self, name)
+            if isinstance(value, str) and any(unicodedata.category(char) in {'Cc', 'Cf'} for char in value):
+                raise ValueError(f'{label}不能包含控制字符或不可见格式字符')
+        self.site_name = text(self.site_name, '站点名称', 1, 60)
+        self.announcement = text(self.announcement, '首页公告', 0, 120)
+        self.footer_text = text(self.footer_text, '页脚说明', 0, 200)
+        if type(self.catalog_page_size) is not int or self.catalog_page_size not in {12, 24, 36, 48}:
+            raise ValueError('商品每页数量必须为12、24、36或48的整数')
+        if not isinstance(self.language, str) or self.language not in {'zh-CN', 'en-US'}:
+            raise ValueError('界面语言必须为 zh-CN 或 en-US')
+        if type(self.version) is not int or self.version < 0:
+            raise ValueError('系统设置版本必须为不小于0的整数')
 
 
 @dataclass

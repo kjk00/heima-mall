@@ -51,8 +51,9 @@
     await window.mallPages.store(id);
   }
 
-  function renderStores(rows){
-    const root=$('#store-search-results');root.hidden=!rows.length;
+  function renderStores(rows,error=''){
+    const root=$('#store-search-results');root.hidden=!rows.length&&!error;
+    if(error){root.innerHTML=`<p class="form-error">店铺搜索暂时不可用：${e(error)}</p><button class="button outline" data-action="retry-products">重试店铺搜索</button>`;return;}
     root.innerHTML=rows.length?`<h3>找到 ${rows.length} 家店铺</h3><div class="store-result-grid">${rows.map(s=>`<article class="store-result-card"><div class="suggestion-store-icon">店</div><div><h4>${e(s.name)}</h4><p>${e(s.description)}</p><small>${s.products} 件在售商品 · 满 ¥${money(s.free_shipping_threshold)} 包邮</small><div class="feature-actions"><button class="button primary" data-search-store="${s.id}">进入店铺</button><button class="button outline" data-feature="support" data-store="${s.id}">联系本店客服</button></div></div></article>`).join('')}</div>`:'';
   }
   input.addEventListener('focus',suggestions);

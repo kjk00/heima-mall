@@ -9,16 +9,24 @@ sys.path.insert(0, str(ROOT))
 from app.database import transaction
 from app.mysql import MySQLDatabase
 from app.config import load_environment
+from app.security import is_password_hash
 
-TABLES = ('stores', 'users', 'credentials', 'products', 'coupons', 'orders', 'order_items', 'sessions',
+TABLES = ('system_settings', 'stores', 'users', 'credentials', 'products', 'coupons', 'orders', 'order_items', 'sessions',
           'cart_items', 'addresses', 'user_coupons', 'refunds', 'tracking_events',
-          'browsing_history', 'reviews', 'comments', 'conversations', 'support_messages')
+          'browsing_history', 'reviews', 'comments', 'conversations', 'support_messages',
+          'login_events', 'notification_reads')
 
 
 def copy_snapshot(source, target):
     counts = {}
     source.execute('BEGIN')
     try:
+        # Check before copying any rows; supported verifiers must never be
+        # hashed twice, and raw passwords must never enter the target database.
+        invalid = sum(not is_password_hash(row[0]) for row in
+                      source.execute('SELECT password_hash FROM users'))
+        if invalid:
+            raise ValueError(f'源SQLite含有{invalid}个无效或明文密码记录，请先修复密码存储后再迁移')
         with transaction(target):
             for table in TABLES:
                 if target.execute(f'SELECT COUNT(*) FROM `{table}`').fetchone()[0]:
@@ -26,6 +34,12 @@ def copy_snapshot(source, target):
             for table in TABLES:
                 columns = [r[1] for r in source.execute(f'PRAGMA table_info({table})')]
                 if not columns:
+                    # This optional singleton did not exist before site settings.
+                    # The target schema is current; an old source keeps defaults
+                    # by leaving the new table empty rather than mutating a backup.
+                    if table in {'system_settings', 'login_events', 'notification_reads'}:
+                        counts[table] = 0
+                        continue
                     raise ValueError(f'源SQLite缺少{table}表，请先使用当前版本完成升级并备份')
                 if any(not column.replace('_', '').isalnum() for column in columns):
                     raise ValueError('源数据库列名不符合预期')

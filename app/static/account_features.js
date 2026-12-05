@@ -2,7 +2,7 @@
 (() => {
   const f = {view:'',page:1,addresses:[],coupons:[],addressId:null,productId:null,discussion:'comments',discussionPage:1,identity:null,chat:[],chatBusy:false,chatKey:null,refundKey:null,refundOrder:null,stores:[],threads:[],storeId:null,storeActive:true,chatEpoch:0};
   const e=escapeHTML;
-  const when=v=>new Date(v).toLocaleString('zh-CN');
+  const when=v=>window.MallPreferences ? window.MallPreferences.formatDate(v) : new Date(v).toLocaleString('zh-CN');
   const stages={awaiting:'等待处理',packing:'打包中',dispatched:'已发货',transit:'运输中',delivered:'已到货'};
   const refundLabels={pending:'退款审核中',approved:'已退款',rejected:'退款申请被拒绝'};
   const request=(path,method,payload)=>api(path,{method,...(payload?{body:JSON.stringify(payload)}:{})});
@@ -63,7 +63,7 @@
     const selected=$('#checkout-coupon').value;
     $('#checkout-coupon').innerHTML='<option value="">不使用优惠券</option>'+eligible.map(c=>`<option value="${c.id}">${e(c.name)} · ${c.store_id?'本店券':'全平台券'} · ${e(couponTerms(c))}</option>`).join('');
     if(eligible.some(c=>String(c.id)===selected))$('#checkout-coupon').value=selected;
-    $('#checkout-form [type="submit"]').disabled=!cart.items.length||!cart.store_active||cart.items.some(p=>!p.is_active||p.quantity>p.stock);
+    $('#checkout-form [type="submit"]').disabled=Boolean(state.catalogReadOnly||state.checkoutSubmitting)||!cart.items.length||!cart.store_active||cart.items.some(p=>!p.is_active||p.quantity>p.stock);
     if(!cart.items.length)$('#checkout-error').textContent='本店购物车已变化，请重新选择店铺结算';
     else if(!cart.store_active)$('#checkout-error').textContent='店铺已暂停营业';
     checkoutSummary();
@@ -72,7 +72,7 @@
   function fillAddress() {
     const a=f.addresses.find(a=>String(a.id)===$('#checkout-address').value);
     if(a){for(const k of ['recipient','phone','address'])$('#checkout-form').elements[k].value=a[k];$('#checkout-save-address').checked=false;}
-    state.checkoutKey=null;
+    checkoutPayloadChanged();
   }
   function checkoutSummary() {
     const c=f.coupons.find(c=>String(c.id)===$('#checkout-coupon').value);
@@ -219,8 +219,8 @@
   });
   $('#support-store').addEventListener('change',event=>selectSupport(event.target.value).catch(err=>toast(friendlyError(err))));
   $('#checkout-address').addEventListener('change',fillAddress);
-  $('#checkout-coupon').addEventListener('change',()=>{state.checkoutKey=null;checkoutSummary();});
-  for(const k of ['recipient','phone','address'])$('#checkout-form').elements[k].addEventListener('input',()=>{$('#checkout-address').value='';state.checkoutKey=null;});
+  $('#checkout-coupon').addEventListener('change',()=>{checkoutPayloadChanged();checkoutSummary();});
+  for(const k of ['recipient','phone','address'])$('#checkout-form').elements[k].addEventListener('input',()=>{$('#checkout-address').value='';checkoutPayloadChanged();});
   $('#support-form textarea').addEventListener('input',()=>{f.chatKey=null;});
   $('#support-earlier').addEventListener('click',()=>loadChat(true).catch(err=>toast(friendlyError(err))));
   setInterval(()=>{if(!document.hidden&&state.user)loadChat().catch(()=>{});},5000);

@@ -215,7 +215,12 @@ async def jwt_user(request, connection):
 
 async def auth_options(request):
     service = request.app.state.auth_mvp
-    return {'password': True, 'sms': service.sms_enabled, 'wechat': service.wechat_enabled, 'jwt': service.codec is not None, 'session_mode': 'jwt-cookie', 'deployment': 'single-worker'}
+    sessions = getattr(request.app.state, 'session_store', None)
+    return {'password': True, 'sms': service.sms_enabled, 'wechat': service.wechat_enabled,
+            'jwt': service.codec is not None, 'session_mode': 'session-cookie',
+            'session_backend': sessions.snapshot()['mode'] if sessions is not None else 'database',
+            'jwt_providers': ['sms', 'wechat'] if service.codec is not None else [],
+            'deployment': 'single-worker'}
 
 
 async def sms_send(payload, request):
@@ -246,7 +251,7 @@ async def sms_send(payload, request):
     return {'message': '验证码已发送', 'expires_in': CHALLENGE_SECONDS, 'retry_after': 60}
 
 
-async def _identity_login(service, provider, identifier, response, connection):
+async def _identity_login(service, provider, identifier, response, connection, request=None):
     # Serialize account creation/credential binding and issue the session together.
     # Unique(provider, identifier) provides the final database concurrency guard.
     async with transaction(connection):
@@ -293,6 +298,9 @@ async def _identity_login(service, provider, identifier, response, connection):
                 raise MallError(409, invalid_identity)
             await connection.execute('INSERT INTO credentials(user_id,provider,identifier,verified_at) VALUES (?,?,?,?)', (row['id'], provider, identifier, int(time.time())))
         access, refresh = await _session(service, row['id'], connection)
+        if request is not None:
+            from app.notifications import record_login
+            await record_login(row['id'], request, connection)
     set_tokens(response, access, refresh)
     return public_user(row)
 
@@ -313,7 +321,7 @@ async def sms_login(payload, request, response, connection):
             del service.codes[payload.phone]
     if not valid:
         raise MallError(401, '验证码不正确或已过期，请重新获取')
-    return await _identity_login(service, 'phone', payload.phone, response, connection)
+    return await _identity_login(service, 'phone', payload.phone, response, connection, request=request)
 
 
 async def wechat_start(request, response):
@@ -347,7 +355,7 @@ async def wechat_login(payload, request, response, connection):
         raise MallError(401, '微信登录状态无效或已过期，请重新扫码')
     response.delete_cookie(STATE_COOKIE, path='/api/auth/wechat')
     openid = await service.exchange_wechat(payload.code)
-    return await _identity_login(service, 'wechat', service.wechat_app_id + ':' + openid, response, connection)
+    return await _identity_login(service, 'wechat', service.wechat_app_id + ':' + openid, response, connection, request=request)
 
 
 async def refresh_tokens(request, response, connection):

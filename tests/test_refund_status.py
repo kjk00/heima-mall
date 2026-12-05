@@ -235,6 +235,11 @@ class RefundStatusMigrationTests(unittest.TestCase):
                 class FakeConnection:
                     def execute(self, sql, parameters=()):
                         calls.append((sql, parameters))
+                        if tuple(parameters[-1:]) == ('system_settings',):
+                            return SimpleNamespace(fetchall=lambda: [
+                                {'column_name': 'updated_by'},
+                                {'column_name': 'updated_at', 'data_type': 'varchar', 'maximum_length': 32},
+                            ])
                         exists = not (missing and tuple(parameters[-2:]) == ('orders','refund_status'))
                         return SimpleNamespace(fetchone=lambda: (1,) if exists else None)
                 @contextmanager
@@ -257,6 +262,11 @@ class AsyncMySQLRefundMigrationTests(unittest.IsolatedAsyncioTestCase):
                 class FakeConnection:
                     async def execute(self, sql, parameters=()):
                         calls.append((sql, parameters))
+                        if tuple(parameters[-1:]) == ('system_settings',):
+                            return SimpleNamespace(fetchall=lambda: [
+                                {'column_name': 'updated_by'},
+                                {'column_name': 'updated_at', 'data_type': 'varchar', 'maximum_length': 32},
+                            ])
                         exists = not (missing and tuple(parameters[-2:]) == ('orders','refund_status'))
                         return SimpleNamespace(fetchone=lambda: (1,) if exists else None)
                 @asynccontextmanager
