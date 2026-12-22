@@ -198,7 +198,7 @@ class WSGIPasswordStorageTests(_PasswordStorageContract, unittest.TestCase):
 @unittest.skipUnless(ASGI_AVAILABLE, 'ASGI test dependencies are not installed')
 class FastAPIPasswordStorageTests(_PasswordStorageContract, unittest.TestCase):
     def open_application(self):
-        import httpx
+        import httpx2
         from fastapi.testclient import TestClient
         from app.main import create_app
         self.application = create_app(self.path)
@@ -206,13 +206,13 @@ class FastAPIPasswordStorageTests(_PasswordStorageContract, unittest.TestCase):
 
         class Browser:
             def __init__(self):
-                self.cookies = httpx.Cookies()
+                self.cookies = httpx2.Cookies()
 
             def request(self, method, path, **kwargs):
                 transport.cookies.clear()
                 transport.cookies.update(self.cookies)
                 response = transport.request(method, path, **kwargs)
-                self.cookies = httpx.Cookies(transport.cookies)
+                self.cookies = httpx2.Cookies(transport.cookies)
                 return response
         self.browser_type = Browser
 

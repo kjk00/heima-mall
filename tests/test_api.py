@@ -1,4 +1,5 @@
 import asyncio
+import io
 import tempfile
 import threading
 import time
@@ -168,6 +169,28 @@ class MallTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/cart', raw=b'[]')['status'], 422)
         self.assertEqual(self.client.post('/api/cart', raw=b'x' * 17000)['status'], 413)
         self.assertEqual(self.client.post('/api/cart', {'product_id': 1}, headers={'Content-Type': 'text/plain'})['status'], 415)
+
+    def test_wsgi_rejects_malformed_content_length(self):
+        from wsgiref.util import setup_testing_defaults
+
+        environ = {}
+        setup_testing_defaults(environ)
+        environ.update({
+            'REQUEST_METHOD': 'POST',
+            'PATH_INFO': '/api/cart',
+            'CONTENT_TYPE': 'application/json',
+            'CONTENT_LENGTH': 'not-a-number',
+            'HTTP_X_REQUESTED_WITH': 'HeimaMall',
+            'wsgi.input': io.BytesIO(b'{}'),
+        })
+        result = {}
+
+        def start_response(status, headers):
+            result['status'] = int(status.split()[0])
+
+        body = b''.join(self.app(environ, start_response))
+        self.assertEqual(result['status'], 400)
+        self.assertIn('请求正文长度不正确', body.decode('utf-8'))
 
     def test_authentication_csrf_and_expired_session(self):
         guest = Client(self.app)

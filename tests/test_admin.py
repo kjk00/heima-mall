@@ -244,6 +244,13 @@ class AdminIntegrationTests(unittest.TestCase):
             self.assertEqual(result['json']['status'], 'cancelled')
         self.assertEqual(self.manager.get('/api/admin/products/1')['json']['stock'], before)
         self.assertEqual(self.customer.get(f"/api/orders/{order['id']}")['json']['status'], 'cancelled')
+        with self.app.state.database.connection() as connection:
+            audits = connection.execute("SELECT actor_id,action,entity_type,entity_id,before_json,after_json FROM audit_logs WHERE action='order_cancel' AND entity_id=? ORDER BY id", (order['id'],)).fetchall()
+        self.assertEqual(len(audits), 1)
+        self.assertEqual((audits[0]['actor_id'], audits[0]['action'], audits[0]['entity_type']),
+                         (self.admin_id, 'order_cancel', 'order'))
+        self.assertIn('pending', audits[0]['before_json'])
+        self.assertIn('cancelled', audits[0]['after_json'])
         paid = self.new_order(paid=True, key='paid-order-cannot-cancel')
         self.assertEqual(self.manager.post(f"/api/admin/orders/{paid['id']}/cancel")['status'], 409)
 

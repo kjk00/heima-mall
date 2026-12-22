@@ -20,7 +20,7 @@ from app.sessions import SessionStore
 from app.modules import MODULES
 from app.database import Database
 from app.cache import CatalogCache
-from app.config import load_environment
+from app.config import load_environment, validate_security_environment
 from app.async_contract import SyncConnectionAdapter
 from app.commerce import Commerce
 from app.errors import MallError
@@ -32,6 +32,7 @@ from app.request_client import request_scheme
 from app.schemas import number, text
 from app.search import SearchEngine
 from app.security import hash_password
+from app.logging_buffer import install_log_buffer
 
 ROOT = Path(__file__).resolve().parent.parent
 SECURITY_HEADERS = [('X-Content-Type-Options', 'nosniff'), ('X-Frame-Options', 'DENY'),
@@ -64,10 +65,13 @@ class MallApplication:
     def __init__(self, database_path=None):
         if database_path is None:
             load_environment()
+        validate_security_environment()
         self.state = SimpleNamespace(
             database=Database(database_path),
             login_attempts=[], captcha_attempts=[], login_lock=threading.Lock(), dummy_password=hash_password(secrets.token_urlsafe(24))
         )
+        self.state.log_runtime = install_log_buffer(self)
+        self.state.log_buffer = self.state.log_runtime.buffer
         self.state.database.initialize()
         self.state.catalog_cache = CatalogCache.from_environment(self.state.database.path)
         self.state.session_store = SessionStore.from_environment(self.state.database.path)
@@ -175,7 +179,10 @@ class MallApplication:
                 content_type = environ.get('CONTENT_TYPE', '').split(';')[0].lower()
                 if content_type != 'application/json':
                     raise MallError(415, '请求内容必须为 application/json')
-                length = int(environ.get('CONTENT_LENGTH') or 0)
+                try:
+                    length = int(environ.get('CONTENT_LENGTH') or 0)
+                except (TypeError, ValueError):
+                    raise MallError(400, '请求正文长度不正确')
                 maximum = 3 * 1024 * 1024 if route.operation in {'admin_upload_image', 'search_photo'} else 16384
                 if not 0 < length <= maximum:
                     raise MallError(413 if length > maximum else 400, '请求正文为空或过大')
@@ -191,6 +198,16 @@ class MallApplication:
                                  keep_blank_values=route.operation in {'notifications','admin_dashboard'})
             except ValueError:
                 raise MallError(422, '查询参数过多')
+            if route.operation == 'admin_system_logs':
+                arguments['level'] = query.get('level', ['all'])[0]
+                arguments['q'] = text(query.get('q', [''])[0], '日志搜索词', 0, 100)
+                arguments['page'] = number(int(query.get('page', ['1'])[0]), '页码', 1, 2**31 - 1)
+                arguments['page_size'] = number(int(query.get('page_size', ['50'])[0]), '每页数量', 1, 100)
+            if route.operation == 'admin_audit_logs':
+                arguments['q'] = text(query.get('q', [''])[0], '审计搜索词', 0, 100)
+                arguments['action'] = query.get('action', ['all'])[0]
+                arguments['page'] = number(int(query.get('page', ['1'])[0]), '页码', 1, 2**31 - 1)
+                arguments['page_size'] = number(int(query.get('page_size', ['50'])[0]), '每页数量', 1, 100)
             if route.operation in {'products', 'orders'}:
                 arguments['page'] = number(int(query.get('page', ['1'])[0]), '页码', 1, 2**31 - 1)
                 arguments['page_size'] = number(int(query.get('page_size', ['12' if route.operation == 'products' else '10'])[0]), '每页数量', 1, 50)

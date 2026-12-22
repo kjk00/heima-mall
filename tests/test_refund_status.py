@@ -153,18 +153,18 @@ class ASGIRefundStatusTests(RefundStatusLifecycle, unittest.TestCase):
         self.setup_clients()
 
     def build_clients(self):
-        import httpx
+        import httpx2
         from fastapi.testclient import TestClient
         from app.main import create_app
         app = create_app(self.path)
         transport = self.enterContext(TestClient(app, raise_server_exceptions=False))
         class Browser:
-            def __init__(self): self.cookies = httpx.Cookies()
+            def __init__(self): self.cookies = httpx2.Cookies()
             def request(self, method, path, **kwargs):
                 transport.cookies.clear()
                 transport.cookies.update(self.cookies)
                 response = transport.request(method, path, **kwargs)
-                self.cookies = httpx.Cookies(transport.cookies)
+                self.cookies = httpx2.Cookies(transport.cookies)
                 return response
         self.user, self.admin = Browser(), Browser()
 

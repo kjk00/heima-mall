@@ -576,9 +576,11 @@ FastAPI 商品浏览有独立并发预算，给交易请求保留数据库连接
 - `MONGODB_URL` / `MONGODB_DATABASE`：商品参数读优化存储（如 `mongodb://127.0.0.1:27017`）；留空或不可达时回退 MySQL `params_json`。库名默认按数据库路径哈希隔离。
 - `OSS_ENDPOINT` / `OSS_ACCESS_KEY` / `OSS_SECRET_KEY` / `OSS_BUCKET` / `OSS_SECURE`：MinIO 对象存储（如 `127.0.0.1:9000`、`minioadmin`、`minioadmin`、`heima-mall`）；留空或不可达时图片回退本地 `uploads/`。
 - `uploads/`：SQLite 模式下位于数据库目录中，默认 MySQL 模式使用 `data/uploads/`；作为 MinIO 的本地回退与备份，请一并保存。
-- `COOKIE_SECURE`：`.env.example` 明确设为 `0`，用于本地 HTTP；通过 HTTPS 提供服务（包括反向代理终止 TLS）时改为 `1`，为认证 Cookie 的设置和清除启用 Secure 属性。
+- `APP_ENV`：设置为 `production` 或 `prod` 时启用生产配置校验；生产环境必须同时设置 `COOKIE_SECURE=1`。
+- `COOKIE_SECURE`：只接受 `0` 或 `1`。`.env.example` 默认 `0`，用于本地 HTTP；通过 HTTPS 提供服务（包括反向代理终止 TLS）时设置为 `1`，为认证 Cookie 的设置和清除启用 Secure 属性。生产环境若未启用 Secure Cookie，服务会在启动时拒绝配置。
 - 密码登录采用 Cookie + Session，并通过 Redis 共享会话元数据。`SESSION_REDIS_URL` 默认复用 `REDIS_URL`，显式空值禁用会话缓存；MySQL 保留七天持久会话和每次认证的撤销校验。详见[登录状态与 Redis Session](docs/login-sessions.md)。
 - `TRUSTED_PROXY_NETWORKS`：逗号分隔的实际反向代理 IP/CIDR，例如 `127.0.0.1/32,::1/128`；默认空值不信任代理头。仅当连接对端在可信网段内，登录、图形验证码、短信、微信及图片搜索限流才使用 `X-Forwarded-For`，从右向左跳过可信代理，采用首个不可信客户端 IP；支持 IPv4/IPv6，并统一 IPv4-mapped IPv6 写法。无效配置、无效或缺失的地址链、重复头或超长链均回退到连接对端；全为可信地址时也回退。旧 `PHOTO_SEARCH_TRUSTED_PROXY` 仅在通用变量完全未声明时兼容使用，显式空值不会回退。可信连接对端的唯一 `X-Forwarded-Proto: http` 或 `https` 也用于同源校验；多值、重复或非法协议头回退连接协议，`Host` 仍须精确匹配且不采用 `X-Forwarded-Host`。入口代理须覆盖客户端自带的 `X-Forwarded-For`、`X-Forwarded-Proto`，后续可信代理可追加真实地址链，且应用端口不应绕过代理对外暴露；不要把任意客户端网段设为可信代理。`run.py` 已关闭 Uvicorn 自动改写客户端地址，自行使用 Uvicorn 启动时同样传入 `--no-proxy-headers`，统一由应用校验代理链。
+- 日志与审计：应用日志经队列异步输出为 JSON，包含 UTC 时间、级别、来源、Trace ID 和脱敏消息。每个请求接受合法的 `X-Trace-ID` 或生成新的 Trace ID，并通过响应头 `X-Trace-ID` 返回。终端管理员可在后台“系统日志”查看本进程最近 2000 条日志，或调用 `GET /api/admin/logs` 筛选日志级别、内容和 Trace ID。关键的商品修改、上下架、后台关闭订单、退款审核和优惠券修改会写入独立的 `audit_logs` 表，保存操作者、动作、对象、Trace ID 及前后 JSON 快照；后台“操作审计”与 `GET /api/admin/audit-logs` 仅终端管理员可访问。日志缓冲区和运行日志随进程生命周期存在，生产环境仍应将标准错误接入日志采集、轮转与集中检索系统。
 - 演示商品可以在 `app/seed.py` 中调整；种子数据不会覆盖已有数据库内的商品。需要重建演示数据时，应先停止服务、备份数据库，再移走 `data/mall.db` 及同名 WAL / SHM 文件后重启。
 
 这是学习和开发起点，支付只更新演示订单状态，不会发生真实扣款，物流信息由管理员手动填写。标准库服务器用于本地开发；正式上线应使用 FastAPI 与生产 ASGI 服务，并根据业务接入真实支付、退款和待支付订单超时释放库存。登录限流目前保存在单个服务进程内。

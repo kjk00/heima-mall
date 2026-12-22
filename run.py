@@ -15,9 +15,13 @@ class LocalServer(ThreadingMixIn, WSGIServer):
 
 
 def main():
-    from app.config import load_environment
-    load_environment()
     parser = argparse.ArgumentParser(description='启动黑马商城 Python 后端')
+    from app.config import load_environment, validate_security_environment
+    load_environment()
+    try:
+        validate_security_environment()
+    except ValueError as error:
+        parser.error(str(error))
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8000)
     parser.add_argument('--backend', choices=['auto', 'stdlib', 'fastapi'], default='fastapi')

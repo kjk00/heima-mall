@@ -170,7 +170,7 @@ class Commerce:
             raise MallError(409, EXPIRED_MESSAGE)
         return result | {'message': '演示支付成功，未发生真实扣款'}
 
-    async def cancel(self, order_id, user, connection, *, allow_inactive_buyer=False):
+    async def cancel(self, order_id, user, connection, *, allow_inactive_buyer=False, audit_actor=None, audit_request=None):
         async with transaction(connection, serialized=False):
             await self.buyer(connection, user['id'], allow_inactive=allow_inactive_buyer)
             order = await self.owned_order(connection, order_id, user['id'])
@@ -188,6 +188,11 @@ class Commerce:
                     await connection.execute('UPDATE products SET stock=stock+?,version=version+1 WHERE id=?',
                                              (item['quantity'], item['product_id']))
                 await connection.execute('UPDATE user_coupons SET used_order_id=NULL WHERE used_order_id=?', (order_id,))
+                if audit_actor is not None:
+                    from app.admin import audit_event
+                    await audit_event(connection, audit_actor, audit_request, 'order_cancel', 'order', order_id,
+                        {'status': order['status'], 'refund_status': order.get('refund_status'), 'total': order['total']},
+                        {'status': 'cancelled', 'refund_status': order.get('refund_status'), 'total': order['total']})
             return await logic.order_data(connection, order_id, user['id'])
 
     async def receive(self, order_id, user, connection):

@@ -136,7 +136,7 @@ async def admin_coupons(user,connection,page=1,page_size=10):
     return (await page_data(connection,'SELECT c.*,(SELECT COUNT(*) FROM user_coupons WHERE coupon_id=c.id) AS claimed_count FROM coupons c WHERE ' + where + ' ORDER BY id DESC',args,page,page_size))
 
 
-async def admin_save_coupon(payload,user,connection,coupon_id=None):
+async def admin_save_coupon(payload,user,connection,coupon_id=None,request=None):
     require_admin(user)
     values = asdict(payload)
     try:
@@ -150,6 +150,7 @@ async def admin_save_coupon(payload,user,connection,coupon_id=None):
             if values['store_id'] is not None:
                 from app.shops import store_row
                 (await store_row(values['store_id'],connection))
+            before = dict(old) if coupon_id is not None else {}
             if coupon_id is None:
                 coupon_id=(await connection.execute('INSERT INTO coupons('+','.join(values)+') VALUES ('+','.join('?' for _ in values)+')',tuple(values.values()))).lastrowid
             else:
@@ -158,6 +159,10 @@ async def admin_save_coupon(payload,user,connection,coupon_id=None):
                 if claimed and any(old[k]!=values[k] for k in ('code','kind','value','threshold','max_discount','starts_at','expires_at','store_id')): raise MallError(409,'已领取优惠券不可修改优惠规则，请新建优惠券')
                 if payload.claim_limit < claimed: raise MallError(409,'领取上限不能低于已领取数量')
                 (await connection.execute('UPDATE coupons SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),coupon_id)))
+            after = dict((await connection.execute('SELECT * FROM coupons WHERE id=?',(coupon_id,))).fetchone())
+            if request is not None:
+                from app.admin import audit_event
+                await audit_event(connection, user, request, 'coupon_save', 'coupon', coupon_id, before, after)
     except sqlite3.IntegrityError: raise MallError(409,'券码已存在')
     return dict((await connection.execute('SELECT * FROM coupons WHERE id=?',(coupon_id,))).fetchone())
 
@@ -206,7 +211,7 @@ async def admin_refunds(user,connection,page=1,page_size=10):
         JOIN orders o ON o.id=r.order_id WHERE ''' + where + " ORDER BY (r.status='pending') DESC,r.id DESC",args,page,page_size))
 
 
-async def admin_decide_refund(refund_id,payload,user,connection):
+async def admin_decide_refund(refund_id,payload,user,connection,request=None):
     require_admin(user)
     async with transaction(connection):
         row=(await connection.execute('SELECT * FROM refunds WHERE id=?',(refund_id,))).fetchone()
@@ -219,6 +224,7 @@ async def admin_decide_refund(refund_id,payload,user,connection):
             if row['status']==decision: return dict(row)
             raise MallError(409,'该退款申请已经审核')
         restock=payload.approve and (payload.restock or order['fulfillment_status']=='unfulfilled')
+        before = dict(row)
         if payload.approve:
             await connection.lock_products(item['product_id'] for item in order['items'])
         (await connection.execute('UPDATE refunds SET status=?,note=?,restocked=?,processed_by=?,processed_at=? WHERE id=?',(decision,payload.note,restock,user['id'],now(),refund_id)))
@@ -227,6 +233,10 @@ async def admin_decide_refund(refund_id,payload,user,connection):
             for item in sorted(order['items'], key=lambda item: item['product_id']):
                 (await connection.execute('UPDATE products SET stock=stock+?,sales=MAX(0,sales-?),version=version+1 WHERE id=?',(item['quantity'] if restock else 0,item['quantity'],item['product_id'])))
             (await connection.execute('UPDATE user_coupons SET used_order_id=NULL WHERE used_order_id=?',(order['id'],)))
+        if request is not None:
+            from app.admin import audit_event
+            after = dict((await connection.execute('SELECT * FROM refunds WHERE id=?',(refund_id,))).fetchone())
+            await audit_event(connection, user, request, 'refund_decision', 'refund', refund_id, before, after)
     return dict((await connection.execute('SELECT * FROM refunds WHERE id=?',(refund_id,))).fetchone())
 
 

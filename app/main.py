@@ -23,7 +23,7 @@ from app.async_cache import AsyncCatalogCache as CatalogCache
 from app.sessions import SessionStore
 from app.commerce import Commerce
 from app.order_expiration import expire_orders_once, run_order_expiration
-from app.config import load_environment
+from app.config import load_environment, validate_security_environment
 from app.errors import MallError
 from app.media import media_file, media_bytes
 from app.storage import ObjectStorage
@@ -32,6 +32,8 @@ from app.request_guard import RequestGuard
 from app.request_client import request_scheme
 from app.search import SearchEngine, sync_enabled
 from app.resilience import RuntimeHealth, run_storage_recovery, run_runtime_monitor, monitor_settings, stop_workers
+from app.logging_buffer import install_log_buffer, remove_log_buffer
+from app.logging_buffer import restore_trace_id, set_trace_id
 from app.schemas import (AdminProductInput, AdminProductUpdateInput, CartInput, CheckoutInput,
                          ImageUploadInput, LoginInput, ProductStatusInput, QuantityInput,
                          RegisterInput, ShipmentInput, UserStatusInput)
@@ -67,6 +69,7 @@ def admin_query(request: Request, operation: str):
 def create_app(database_path: str | Path | None=None):
     if database_path is None:
         load_environment()
+    validate_security_environment()
     monitor_thresholds = monitor_settings()
     database = Database(database_path)
     catalog_cache = CatalogCache.from_environment(database.path)
@@ -90,6 +93,7 @@ def create_app(database_path: str | Path | None=None):
         sync_task = None
         media_task = None
         monitor_task = None
+        log_runtime = install_log_buffer(application)
         try:
             await database.initialize()
             await expire_orders_once(database)
@@ -122,7 +126,10 @@ def create_app(database_path: str | Path | None=None):
                     try:
                         await asyncio.to_thread(application.state.photo_search.close)
                     finally:
-                        await database.close()
+                        try:
+                            await database.close()
+                        finally:
+                            remove_log_buffer(log_runtime)
     application = FastAPI(title='黑马商城 API', version='2.0.0', lifespan=lifespan, docs_url=None, redoc_url=None, description='商品、用户、购物车和订单接口。金额单位：人民币分。支付仅用于演示。')
     application.openapi = openapi_document
     application.add_middleware(RequestGuard)
@@ -132,6 +139,7 @@ def create_app(database_path: str | Path | None=None):
     application.state.session_store = SessionStore.from_environment(database.path, asynchronous=True)
     application.state.search_engine = search_engine
     application.state.runtime_health = runtime_health
+    application.state.log_buffer = None
     application.state.media_root = database.path.parent / 'uploads'
     application.state.storage = ObjectStorage.from_environment(application.state.media_root)
     runtime_health.declare('media_recovery', enabled=bool(application.state.storage.primary
@@ -173,9 +181,14 @@ def create_app(database_path: str | Path | None=None):
     @application.middleware('http')
     async def protect_requests(request: Request, call_next):
         request.state.request_id = secrets.token_hex(12)
+        request.state.trace_id = request.headers.get('x-trace-id', '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', request.state.trace_id):
+            request.state.trace_id = secrets.token_hex(16)
+        previous_trace = set_trace_id(request.state.trace_id)
         started = time.monotonic()
         def secure(response):
             response.headers['X-Request-ID'] = request.state.request_id
+            response.headers['X-Trace-ID'] = request.state.trace_id
             response.headers['X-Content-Type-Options'] = 'nosniff'
             response.headers['X-Frame-Options'] = 'DENY'
             response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
@@ -183,26 +196,27 @@ def create_app(database_path: str | Path | None=None):
             if request.url.path.startswith('/api/'):
                 response.headers['Cache-Control'] = 'no-store'
             return response
-        if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and request.url.path.startswith('/api/'):
-            origin = request.headers.get('origin')
-            if request.headers.get('x-requested-with') != 'HeimaMall':
-                return secure(JSONResponse({'detail': '请求缺少 X-Requested-With: HeimaMall 标头'}, status_code=403))
-            try:
-                same_origin = not origin or (urlsplit(origin).scheme, urlsplit(origin).netloc) == (request_scheme(request, request.url.scheme), request.url.netloc)
-            except ValueError:
-                same_origin = False
-            if not same_origin:
-                return secure(JSONResponse({'detail': '不允许跨站提交请求'}, status_code=403))
-        acquired = False
-        if request.url.path.startswith('/api/') and request.url.path != '/api/health':
-            try:
-                async with asyncio.timeout(queue_wait):
-                    await admission.acquire()
-                acquired = True
-            except TimeoutError:
-                runtime_health.increment('admission_rejected')
-                return secure(JSONResponse({'detail':'请求过于繁忙，请稍后重试'},status_code=503,headers={'Retry-After':'1'}))
         try:
+            response = None
+            if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and request.url.path.startswith('/api/'):
+                origin = request.headers.get('origin')
+                if request.headers.get('x-requested-with') != 'HeimaMall':
+                    return secure(JSONResponse({'detail': '请求缺少 X-Requested-With: HeimaMall 标头'}, status_code=403))
+                try:
+                    same_origin = not origin or (urlsplit(origin).scheme, urlsplit(origin).netloc) == (request_scheme(request, request.url.scheme), request.url.netloc)
+                except ValueError:
+                    same_origin = False
+                if not same_origin:
+                    return secure(JSONResponse({'detail': '不允许跨站提交请求'}, status_code=403))
+            acquired = False
+            if request.url.path.startswith('/api/') and request.url.path != '/api/health':
+                try:
+                    async with asyncio.timeout(queue_wait):
+                        await admission.acquire()
+                    acquired = True
+                except TimeoutError:
+                    runtime_health.increment('admission_rejected')
+                    return secure(JSONResponse({'detail':'请求过于繁忙，请稍后重试'},status_code=503,headers={'Retry-After':'1'}))
             try:
                 response = await call_next(request)
             except Exception as error:
@@ -212,8 +226,11 @@ def create_app(database_path: str | Path | None=None):
                 response = JSONResponse({'detail': '服务暂时不可用，请稍后重试',
                     'request_id': request.state.request_id}, status_code=500)
         finally:
-            if acquired:
+            if locals().get('acquired', False):
                 admission.release()
+            restore_trace_id(previous_trace)
+        if response is None:
+            response = JSONResponse({'detail': '服务暂时不可用，请稍后重试'}, status_code=503)
         if response.status_code >= 500:
             LOGGER.warning('request_unavailable request_id=%s status=%s duration_ms=%s',
                 request.state.request_id, response.status_code, round((time.monotonic()-started)*1000))
@@ -273,6 +290,14 @@ def create_app(database_path: str | Path | None=None):
     @application.get('/api/admin/diagnostics', tags=['系统'])
     async def diagnostics(request: Request, user: Admin, connection: Connection):
         return await admin.admin_diagnostics(user, request, connection)
+
+    @application.get('/api/admin/logs', tags=['系统'])
+    async def system_logs(request: Request, user: Admin, level: str='all', q: str=Query('', max_length=100), page: int=Query(1, ge=1, le=2147483647), page_size: int=Query(50, ge=1, le=100)):
+        return admin.admin_system_logs(user, request, level, q, page, page_size)
+
+    @application.get('/api/admin/audit-logs', tags=['系统'])
+    async def audit_logs(request: Request, user: Admin, connection: Connection, q: str=Query('', max_length=100), action: str=Query('all', pattern='^(all|product_update|product_status|order_cancel|refund_decision|coupon_save)$'), page: int=Query(1, ge=1, le=2147483647), page_size: int=Query(50, ge=1, le=100)):
+        return await admin.admin_audit_logs(user, connection, q, action, page, page_size)
 
     def snapshot_headers(response, metadata):
         response.headers.update({'X-Catalog-Mode': 'snapshot',
@@ -404,8 +429,8 @@ def create_app(database_path: str | Path | None=None):
         return (await admin.admin_update_product(product_id, payload, user, request, connection))
 
     @application.patch('/api/admin/products/{product_id}/status', tags=['后台商品'])
-    async def admin_product_status(product_id: ProductId, payload: ProductStatusInput, user: Admin, connection: Connection):
-        return (await admin.admin_product_status(product_id, payload, user, connection))
+    async def admin_product_status(product_id: ProductId, payload: ProductStatusInput, request: Request, user: Admin, connection: Connection):
+        return (await admin.admin_product_status(product_id, payload, user, connection, request))
 
     @application.post('/api/admin/images', status_code=201, tags=['后台商品'])
     async def admin_upload_image(payload: ImageUploadInput, request: Request, user: Admin):
@@ -424,8 +449,8 @@ def create_app(database_path: str | Path | None=None):
         return (await admin.admin_ship_order(order_id, payload, user, connection))
 
     @application.post('/api/admin/orders/{order_id}/cancel', tags=['后台订单'])
-    async def admin_cancel_order(order_id: OrderId, user: Admin, connection: Connection):
-        return (await admin.admin_cancel_order(order_id, user, connection))
+    async def admin_cancel_order(order_id: OrderId, request: Request, user: Admin, connection: Connection):
+        return (await admin.admin_cancel_order(order_id, user, connection, request))
 
     @application.get('/api/admin/users', tags=['后台用户'])
     async def admin_users(request: Request, user: Admin, connection: Connection):
@@ -438,6 +463,8 @@ def create_app(database_path: str | Path | None=None):
         handler=getattr(MODULES[route.module],route.operation)
         path_names=set(re.findall(r'\{(\w+)\}',route.path))
         async def endpoint(**arguments):
+            if 'request' in inspect.signature(handler).parameters:
+                arguments.setdefault('request', arguments.get('request'))
             if route.operation in CatalogCache.OPERATIONS:
                 cache_arguments = {key: value for key, value in arguments.items() if key != 'connection'}
                 return (await catalog_cache.read(arguments['connection'], route.operation, cache_arguments, lambda: handler(**arguments)))
@@ -458,6 +485,8 @@ def create_app(database_path: str | Path | None=None):
                 annotation=str;default=Query('comments',pattern='^(comments|reviews)$')
             elif name=='q':
                 annotation=str;default=Query('',max_length=100)
+            elif name=='action':
+                annotation=str;default=Query('all')
             elif name=='status':
                 annotation=str;default=Query('all',pattern='^(all|active|inactive)$')
             elif name=='store_id':
@@ -466,6 +495,8 @@ def create_app(database_path: str | Path | None=None):
             elif name in {'stock_threshold','order_min_total'}:
                 annotation=int
                 default=Query(param.default,ge=0,le=1_000_000 if name=='stock_threshold' else 100_000_000)
+            elif name=='page_size' and route.operation in {'admin_system_logs','admin_audit_logs'}:
+                annotation=int;default=Query(param.default,ge=1,le=100)
             else:
                 annotation=int
                 default=Query(param.default,ge=0 if name in {'after_id','before_id'} else 1,le=50 if name=='page_size' else 2**63-1)

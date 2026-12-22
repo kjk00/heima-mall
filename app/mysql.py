@@ -122,12 +122,17 @@ class MySQLConnection:
             raise sqlite3.OperationalError('MySQL数据库操作失败') from error
 
     def executemany(self, sql, parameters):
-        # Preserve lastrowid/row semantics across the two backends; seed and
-        # migration batches are bounded and run in one transaction.
-        result = None
-        for values in parameters:
-            result = self.execute(sql, values)
-        return result
+        values = list(parameters)
+        if not values:
+            return None
+        try:
+            with self.raw.cursor() as cursor:
+                cursor.executemany(translate_sql(sql), values)
+                return Result(cursor)
+        except self.driver.IntegrityError as error:
+            raise sqlite3.IntegrityError('MySQL数据约束冲突') from error
+        except self.driver.MySQLError as error:
+            raise sqlite3.OperationalError('MySQL数据库操作失败') from error
 
     def begin_transaction(self, serialized=True):
         self.execute('START TRANSACTION')

@@ -89,6 +89,61 @@ async def admin_diagnostics(user, request, connection):
     return result
 
 
+async def audit_event(connection, user, request, action, entity_type, entity_id, before, after):
+    import json
+    from app.logging_buffer import current_trace_id
+    await connection.execute(
+        'INSERT INTO audit_logs(created_at,actor_id,action,entity_type,entity_id,before_json,after_json,trace_id) '
+        'VALUES (?,?,?,?,?,?,?,?)',
+        (datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), user['id'], action,
+         entity_type, str(entity_id), json.dumps(before, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+         json.dumps(after, ensure_ascii=False, sort_keys=True, separators=(',', ':')),
+         request_trace(request, current_trace_id())))
+
+
+def request_trace(request, fallback=''):
+    state = getattr(request, 'state', None)
+    return getattr(state, 'trace_id', None) or fallback or ''
+
+
+async def admin_audit_logs(user, connection, q='', action='all', page=1, page_size=50):
+    require_super_admin(user)
+    if len(q) > 100 or action not in {'all', 'product_update', 'product_status', 'order_cancel', 'refund_decision', 'coupon_save'}:
+        raise MallError(422, '审计日志筛选条件不正确')
+    if not 1 <= page <= 2**31 - 1 or not 1 <= page_size <= 100:
+        raise MallError(422, '审计日志分页参数不正确')
+    clauses, parameters = [], []
+    if action != 'all':
+        clauses.append('action=?')
+        parameters.append(action)
+    if q:
+        clauses.append('(entity_id LIKE ? OR before_json LIKE ? OR after_json LIKE ?)')
+        pattern = '%' + q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+        parameters.extend((pattern, pattern, pattern))
+    where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
+    total = (await connection.execute('SELECT COUNT(*) FROM audit_logs' + where, parameters)).fetchone()[0]
+    rows = await connection.execute('SELECT id,created_at,actor_id,action,entity_type,entity_id,before_json,after_json,trace_id '
+        'FROM audit_logs' + where + ' ORDER BY id DESC LIMIT ? OFFSET ?',
+        (*parameters, page_size, (page - 1) * page_size))
+    return {'items': [dict(row) for row in rows], 'total': total, 'page': page, 'page_size': page_size}
+
+
+def admin_system_logs(user, request, level='all', q='', page=1, page_size=50):
+    require_super_admin(user)
+    if level not in {'all', 'WARNING', 'ERROR', 'CRITICAL'}:
+        raise MallError(422, '日志级别不正确')
+    if not isinstance(q, str) or len(q) > 100:
+        raise MallError(422, '日志搜索词不正确')
+    if not isinstance(page, int) or not 1 <= page <= 2**31 - 1:
+        raise MallError(422, '日志页码不正确')
+    if not isinstance(page_size, int) or not 1 <= page_size <= 100:
+        raise MallError(422, '日志每页数量不正确')
+    buffer = getattr(request.app.state, 'log_buffer', None)
+    if buffer is None:
+        return {'items': [], 'total': 0, 'page': page, 'page_size': page_size, 'capacity': 0}
+    return buffer.page(level=level, q=q, page=page, page_size=page_size)
+
+
 async def admin_setup_status(request, connection):
     exists = (await connection.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1")).fetchone()
     return {'setup_required': not bool(exists), 'can_setup': False}
@@ -271,6 +326,13 @@ async def admin_update_product(product_id, payload, user, request, connection):
                                     [values[column] for column in PRODUCT_COLUMNS] + [product_id, payload.version]))
         if result.rowcount != 1:
             raise MallError(409, '商品或库存已发生变化，请重新打开编辑窗口后保存')
+        after = dict(current)
+        for key in ('name','subtitle','category','price','original_price','stock','image','badge','color',
+                    'description','detail_html','is_active','store_id'):
+            after[key] = values[key]
+        after['version'] = payload.version + 1
+        await audit_event(connection, user, request, 'product_update', 'product', product_id,
+                          {key: current.get(key) for key in after}, after)
     await mirror_params(product_id, connection)
     return (await admin_product(product_id, user, connection))
 
@@ -286,7 +348,7 @@ async def mirror_params(product_id, connection):
         await mongodb.write_params(product_id, mongodb.parse_params(row['params_json']), path, row['version'])
 
 
-async def admin_product_status(product_id, payload, user, connection):
+async def admin_product_status(product_id, payload, user, connection, request=None):
     from app.shops import store_row
     require_admin(user)
     async with transaction(connection):
@@ -296,6 +358,12 @@ async def admin_product_status(product_id, payload, user, connection):
                                     (payload.is_active, product_id, payload.version)))
         if result.rowcount != 1:
             raise MallError(409, '商品已发生变化，请刷新后重试')
+        if request is not None:
+            after = dict(product)
+            after['is_active'] = payload.is_active
+            after['version'] = payload.version + 1
+            await audit_event(connection, user, request, 'product_status', 'product', product_id,
+                              {key: product.get(key) for key in after}, after)
     return (await admin_product(product_id, user, connection))
 
 
@@ -377,11 +445,12 @@ async def admin_ship_order(order_id, payload, user, connection):
         return (await admin_order(order_id, user, connection))
 
 
-async def admin_cancel_order(order_id, user, connection):
+async def admin_cancel_order(order_id, user, connection, request=None):
     from app.commerce import Commerce
     require_admin(user)
     order = (await admin_order(order_id, user, connection))
-    await Commerce().cancel(order_id, {'id': order['user_id']}, connection, allow_inactive_buyer=True)
+    await Commerce().cancel(order_id, {'id': order['user_id']}, connection, allow_inactive_buyer=True,
+                            audit_actor=user if request is not None else None, audit_request=request)
     return (await admin_order(order_id, user, connection))
 
 

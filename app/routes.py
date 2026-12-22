@@ -63,6 +63,8 @@ ROUTES = [
     Route('GET', '/api/admin/auth/me', 'admin_me', '当前管理员', '后台登录', admin=True),
     Route('GET', '/api/admin/dashboard', 'admin_dashboard', '经营概览', '后台管理', admin=True),
     Route('GET', '/api/admin/diagnostics', 'admin_diagnostics', '运行状态与降级诊断（终端管理员）', '系统', admin=True),
+    Route('GET', '/api/admin/logs', 'admin_system_logs', '系统运行日志（终端管理员）', '系统', admin=True),
+    Route('GET', '/api/admin/audit-logs', 'admin_audit_logs', '关键操作审计日志（终端管理员）', '系统', admin=True),
     Route('GET', '/api/admin/options', 'admin_options', '商品分类与图片素材', '后台管理', admin=True),
     Route('GET', '/api/admin/products', 'admin_products', '管理商品列表', '后台商品', admin=True),
     Route('POST', '/api/admin/products', 'admin_create_product', '新增商品', '后台商品', AdminProductInput, status=201, admin=True),

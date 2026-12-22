@@ -102,6 +102,21 @@ CREATE TABLE IF NOT EXISTS `notification_reads` (
     FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE IF NOT EXISTS `audit_logs` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `created_at` VARCHAR(20) NOT NULL,
+    `actor_id` BIGINT NOT NULL,
+    `action` VARCHAR(40) NOT NULL,
+    `entity_type` VARCHAR(32) NOT NULL,
+    `entity_id` VARCHAR(200) NOT NULL,
+    `before_json` MEDIUMTEXT NOT NULL,
+    `after_json` MEDIUMTEXT NOT NULL,
+    `trace_id` VARCHAR(64) NOT NULL DEFAULT '',
+    PRIMARY KEY (`id`),
+    KEY `audit_logs_created` (`created_at`,`id`),
+    KEY `audit_logs_entity` (`entity_type`,`entity_id`,`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE IF NOT EXISTS `credentials` (
     `id` BIGINT NOT NULL AUTO_INCREMENT,
     `user_id` BIGINT NOT NULL,

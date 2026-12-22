@@ -14,7 +14,7 @@ from app.security import is_password_hash
 TABLES = ('system_settings', 'stores', 'users', 'credentials', 'products', 'coupons', 'orders', 'order_items', 'sessions',
           'cart_items', 'addresses', 'user_coupons', 'refunds', 'tracking_events',
           'browsing_history', 'reviews', 'comments', 'conversations', 'support_messages',
-          'login_events', 'notification_reads')
+          'login_events', 'notification_reads', 'audit_logs')
 
 
 def copy_snapshot(source, target):

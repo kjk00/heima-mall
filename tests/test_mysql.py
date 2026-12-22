@@ -28,6 +28,59 @@ from tests.client import Client
 
 
 class MySQLContractTests(unittest.TestCase):
+    def test_executemany_uses_driver_batch_and_preserves_result_metadata(self):
+        calls = []
+
+        class Cursor:
+            rowcount = 3
+            lastrowid = 41
+            description = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def executemany(self, sql, parameters):
+                calls.append((sql, parameters))
+
+        class Driver:
+            class IntegrityError(Exception):
+                pass
+
+            class MySQLError(Exception):
+                pass
+
+        raw = SimpleNamespace(cursor=lambda: Cursor())
+        connection = MySQLConnection(raw, Driver)
+        result = connection.executemany('INSERT INTO products(name) VALUES (?)', [('one',), ('two',), ('three',)])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], [('one',), ('two',), ('three',)])
+        self.assertEqual((result.rowcount, result.lastrowid), (3, 41))
+
+    def test_executemany_maps_integrity_errors_to_sqlite_contract(self):
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def executemany(self, sql, parameters):
+                raise Driver.IntegrityError('duplicate')
+
+        class Driver:
+            class IntegrityError(Exception):
+                pass
+
+            class MySQLError(Exception):
+                pass
+
+        connection = MySQLConnection(SimpleNamespace(cursor=lambda: Cursor()), Driver)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, '约束冲突'):
+            connection.executemany('INSERT INTO products(name) VALUES (?)', [('same',), ('same',)])
+
     def test_paginated_count_uses_a_mysql_compatible_derived_table(self):
         with sqlite3.connect(':memory:') as raw:
             raw.row_factory = sqlite3.Row

@@ -26,17 +26,25 @@ const paths = {
   settings:'<path d="m9 3-.5 2-2 .9-1.8-.5-2 3.4L4 10.3v3.4l-1.3 1.5 2 3.4 1.8-.5 2 .9.5 2h4l.5-2 2-.9 1.8.5 2-3.4-1.3-1.5v-3.4l1.3-1.5-2-3.4-1.8.5-2-.9-.5-2Z"/><circle cx="11" cy="12" r="3"/>',
 };
 const icon = name => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.package}</svg>`;
-const titles = {dashboard:'经营概览',products:'商品管理',orders:'订单管理',users:'用户管理',settings:'系统设置'};
+const titles = {dashboard:'经营概览',products:'商品管理',orders:'订单管理',users:'用户管理',settings:'系统设置',logs:'系统日志',audit:'操作审计'};
 const labels = {headphones:'降噪耳机',backpack:'双肩包',sneakers:'休闲鞋',candle:'香氛蜡烛',speaker:'蓝牙音箱',mug:'马克杯',skincare:'洁面乳',bottle:'保温水杯',sunglasses:'太阳镜',coffee:'挂耳咖啡',lamp:'桌面台灯',yoga:'瑜伽垫'};
 const adminScopeValues = new URLSearchParams(location.search || '').getAll('scope');
 const adminScope = adminScopeValues.length === 1 && ['store','super'].includes(adminScopeValues[0]) ? adminScopeValues[0] : null;
 const invalidAdminScope = adminScopeValues.length > 0 && !adminScope;
-const freshFilter = () => ({q:'',status:'all',category:'',page:1,page_size:window.MallPreferences?.get().catalog_page_size || 10,store_id:''});
-const state = {user:null,setupRequired:false,section:'dashboard',filters:{products:freshFilter(),orders:freshFilter(),users:freshFilter()},options:{categories:[],images:[]},products:new Map(),orders:new Map(),users:new Map(),editProduct:null,editorGeneration:0,uploadBusy:false,shippingOrder:null,confirmAction:null,confirmBusy:false};
+const preferredPageSize = () => window.MallPreferences?.get().catalog_page_size || 10;
+const freshFilter = () => ({q:'',status:'all',category:'',page:1,page_size:preferredPageSize(),store_id:''});
+const state = {user:null,setupRequired:false,section:'dashboard',filters:{products:freshFilter(),orders:freshFilter(),users:freshFilter(),logs:{q:'',level:'all',page:1,page_size:preferredPageSize()},audit:{q:'',action:'all',page:1,page_size:preferredPageSize()}},options:{categories:[],images:[]},products:new Map(),orders:new Map(),users:new Map(),editProduct:null,editorGeneration:0,uploadBusy:false,shippingOrder:null,confirmAction:null,confirmBusy:false};
 let requestSequence = 0;
 let authCheckSequence = 0;
 let toastTimer;
 let personalPreferenceGlobals = {language:'zh-CN',catalog_page_size:24};
+function resetAdminPreferencePages() {
+  const pageSize = preferredPageSize();
+  for (const section of ['products','orders','users','logs','audit']) {
+    state.filters[section].page = 1;
+    state.filters[section].page_size = pageSize;
+  }
+}
 function syncAdminPreferences() {
   if (!window.MallPreferences) return;
   const prefs = window.MallPreferences.setContext(state.user,personalPreferenceGlobals);
@@ -45,9 +53,7 @@ function syncAdminPreferences() {
 window.mallUpdatePreferenceGlobals = settings => {
   personalPreferenceGlobals = {...personalPreferenceGlobals,language:settings.language,catalog_page_size:settings.catalog_page_size};
   syncAdminPreferences();
-  if (window.MallPreferences) for (const section of ['products','orders','users']) {
-    state.filters[section].page = 1; state.filters[section].page_size = window.MallPreferences.get().catalog_page_size;
-  }
+  if (window.MallPreferences) resetAdminPreferencePages();
 };
 const channel = (() => { try { return typeof BroadcastChannel === 'function' ? new BroadcastChannel('heima-mall') : null; } catch { return null; } })();
 
@@ -164,6 +170,9 @@ async function loadOptions() {
   document.querySelectorAll('[data-section="settings"]').forEach(button=>{
     button.hidden=!(state.user?.role==='admin' && state.user?.is_active && state.user?.is_super_admin);
   });
+  document.querySelectorAll('[data-section="logs"], [data-section="audit"]').forEach(button=>{
+    button.hidden=!(state.user?.role==='admin' && state.user?.is_active && state.user?.is_super_admin);
+  });
   window.adminSystemSettings?.applyPermissions();
 }
 
@@ -193,7 +202,7 @@ async function enterAdmin(user) {
   if (state.user !== user) return;
   const requestedSection = location.hash.slice(1);
   const preferred = {home:'dashboard',products:'products',orders:'orders'}[window.MallPreferences?.get().default_entry] || 'dashboard';
-  await navigate(titles[requestedSection] && (requestedSection !== 'settings' || user.is_super_admin) ? requestedSection : preferred, false);
+  await navigate(titles[requestedSection] && (!['settings','logs','audit'].includes(requestedSection) || user.is_super_admin) ? requestedSection : preferred, false);
 }
 
 function closeSidebar() {
@@ -204,7 +213,7 @@ function closeSidebar() {
 
 async function navigate(section, updateHash = true) {
   if (!titles[section] || !state.user) return;
-  if (section === 'settings' && !state.user.is_super_admin) { toast('需要终端管理员权限'); return; }
+  if (['settings','logs','audit'].includes(section) && !state.user.is_super_admin) { toast('需要终端管理员权限'); return; }
   state.section = section;
   if (updateHash) history.replaceState(null,'',`${location.pathname}${location.search || ''}#${section}`);
   document.querySelectorAll('[data-panel]').forEach(panel => { panel.hidden = panel.dataset.panel !== section; });
@@ -271,7 +280,7 @@ function renderDashboard(data) {
 async function loadCurrent({explicit = false} = {}) {
   if (!state.user) return;
   window.adminSystemSettings?.applyPermissions();
-  if (state.section === 'settings' && !state.user.is_super_admin) { await navigate('dashboard'); return; }
+  if (['settings','logs','audit'].includes(state.section) && !state.user.is_super_admin) { await navigate('dashboard'); return; }
   if (state.section === 'settings') {
     const sequence = ++requestSequence;
     $('#admin-refresh').disabled = true;
@@ -285,6 +294,26 @@ async function loadCurrent({explicit = false} = {}) {
       await window.adminSystemSettings.load({notifyDirty: explicit});
     }
     finally { if (sequence === requestSequence) $('#admin-refresh').disabled = false; }
+    return;
+  }
+  if (state.section === 'audit') {
+    const sequence = ++requestSequence; $('#admin-refresh').disabled = true; const target = $('#audit-table'); target.innerHTML = emptyRow(6,'正在加载…');
+    try { const result = await api('/admin/audit-logs?' + new URLSearchParams(state.filters.audit)); if (sequence !== requestSequence || !state.user) return; target.innerHTML = result.items.length ? result.items.map(item => `<tr><td>${escapeHTML(item.created_at)}</td><td>${item.actor_id}</td><td>${escapeHTML(item.action)}</td><td>${escapeHTML(item.entity_type)} #${escapeHTML(item.entity_id)}</td><td class="log-message">${escapeHTML(item.trace_id || '—')}</td><td class="log-message"><div>前：${escapeHTML(item.before_json)}</div><div>后：${escapeHTML(item.after_json)}</div></td></tr>`).join('') : emptyRow(6,'暂时没有符合条件的审计记录'); pagination('audit',result); } catch (error) { if (sequence === requestSequence && state.user) target.innerHTML = emptyRow(6,friendlyError(error),true); } finally { if (sequence === requestSequence) $('#admin-refresh').disabled = false; } return;
+  }
+  if (state.section === 'logs') {
+    const sequence = ++requestSequence;
+    $('#admin-refresh').disabled = true;
+    const target = $('#logs-table');
+    target.innerHTML = emptyRow(4,'正在加载…');
+    try {
+      const result = await api('/admin/logs?' + new URLSearchParams(state.filters.logs));
+      if (sequence !== requestSequence || !state.user) return;
+      target.innerHTML = result.items.length ? result.items.map(item => `<tr><td>${escapeHTML(item.timestamp)}</td><td><span class="status ${item.level === 'WARNING' ? 'pending' : 'cancelled'}">${escapeHTML(item.level)}</span></td><td>${escapeHTML(item.logger)}</td><td class="log-message">${escapeHTML(item.message)}</td></tr>`).join('') : emptyRow(4,'暂时没有符合条件的日志');
+      pagination('logs',result);
+      $('#last-refreshed').textContent = `更新于 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;
+    } catch (error) {
+      if (sequence === requestSequence && state.user) target.innerHTML = emptyRow(4,friendlyError(error),true);
+    } finally { if (sequence === requestSequence) $('#admin-refresh').disabled = false; }
     return;
   }
   if(window.adminFeatures?.handles(state.section)) { ++requestSequence; await window.adminFeatures.load();return; }
@@ -526,12 +555,14 @@ $('#confirm-submit').addEventListener('click',async () => {
   finally { state.confirmBusy = false;$('#confirm-submit').disabled = false; }
 });
 
-for (const section of ['products','orders','users']) {
+for (const section of ['products','orders','users','logs','audit']) {
   const form = document.getElementById(`${section}-filter`);
   const applyFilter = async () => { state.filters[section] = {...state.filters[section],...Object.fromEntries(new FormData(form)),page:1};await loadCurrent(); };
   form.addEventListener('submit',event => { event.preventDefault();applyFilter(); });
   form.querySelectorAll('select').forEach(select => select.addEventListener('change',applyFilter));
-  form.querySelector('input[type=search]').addEventListener('search',applyFilter);
+  const search = form.querySelector('input[type=search]');
+  search?.addEventListener('search',applyFilter);
+  search?.addEventListener('change',applyFilter);
 }
 
 document.querySelectorAll('dialog').forEach(dialog => {
@@ -676,7 +707,7 @@ window.MallPreferences?.configure({api,toast,controls:'.topbar-actions',sync:syn
   changed:async preferences => {
     window.MallPreferences.setContext(state.user,personalPreferenceGlobals,preferences);
     document.documentElement.lang = window.MallPreferences.get().language;
-    for (const section of ['products','orders','users']) { state.filters[section].page = 1; state.filters[section].page_size = window.MallPreferences.get().catalog_page_size; }
+    resetAdminPreferencePages();
     window.adminFeatures?.resetPreferencePages?.();
     if (state.user) await loadCurrent();
   },

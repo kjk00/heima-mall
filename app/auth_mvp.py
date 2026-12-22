@@ -5,6 +5,7 @@ one worker. Persistent identities and refresh rotation remain database-backed.
 """
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -20,6 +21,8 @@ from app.async_contract import transaction
 from app.errors import MallError
 from app.request_client import client_host
 from app.security import hash_password_async, token_hash
+
+LOGGER = logging.getLogger(__name__)
 
 ACCESS_COOKIE = 'heima_access'
 REFRESH_COOKIE = 'heima_refresh'
@@ -178,6 +181,7 @@ def clear_tokens(response):
     response.delete_cookie(ACCESS_COOKIE, path='/', secure=secure)
     response.delete_cookie(REFRESH_COOKIE, path='/api/auth', secure=secure)
     response.delete_cookie(STATE_COOKIE, path='/api/auth/wechat', secure=secure)
+    LOGGER.info('authentication_tokens_cleared')
 
 
 async def _session(service, user_id, connection):

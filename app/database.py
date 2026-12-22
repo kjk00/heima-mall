@@ -53,6 +53,19 @@ CREATE TABLE IF NOT EXISTS notification_reads (
     user_id INTEGER NOT NULL REFERENCES users(id), notification_id TEXT NOT NULL, read_at TEXT NOT NULL,
     PRIMARY KEY(user_id,notification_id)
 );
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    actor_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    before_json TEXT NOT NULL,
+    after_json TEXT NOT NULL,
+    trace_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS audit_logs_created ON audit_logs(created_at,id);
+CREATE INDEX IF NOT EXISTS audit_logs_entity ON audit_logs(entity_type,entity_id,id);
 CREATE TABLE IF NOT EXISTS credentials (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
     provider TEXT NOT NULL CHECK(provider IN ('phone','wechat')),

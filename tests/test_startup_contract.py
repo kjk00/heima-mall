@@ -9,11 +9,27 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from app.dependencies import DEPENDENCY_GROUPS, missing_dependencies, selected_groups
+from app.config import validate_security_environment
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 class StartupContractTests(unittest.TestCase):
+    def test_production_requires_secure_authentication_cookies(self):
+        for environment in (
+            {'APP_ENV': 'production'},
+            {'APP_ENV': 'prod', 'COOKIE_SECURE': '0'},
+        ):
+            with self.subTest(environment=environment), self.assertRaisesRegex(ValueError, 'COOKIE_SECURE=1'):
+                validate_security_environment(environment)
+        validate_security_environment({'APP_ENV': 'production', 'COOKIE_SECURE': '1'})
+        validate_security_environment({'APP_ENV': 'development', 'COOKIE_SECURE': '0'})
+
+    def test_cookie_secure_accepts_only_explicit_boolean_values(self):
+        for value in ('true', 'yes', '2', ''):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, '只能设置为 0 或 1'):
+                validate_security_environment({'APP_ENV': 'development', 'COOKIE_SECURE': value})
+
     def test_import_main_does_not_load_environment_or_construct_services(self):
         code = '''
 from unittest.mock import patch
