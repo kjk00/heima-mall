@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from tests import SEARCH_SERVICE_ENVIRONMENT
+from tests.search_resources import drop_sync_resources
 
 ENABLED = os.getenv('SEARCH_INTEGRATION_TESTS') == '1'
 
@@ -58,14 +59,20 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / 'search.db'
+        self.enterContext(patch('app.search_sync.REINDEX_LOCK_DIR', self.path.parent / 'locks'))
         self.environment = patch.dict(os.environ, ENV)
         self.environment.start()
         self.addCleanup(self.environment.stop)
+        # Keep clients, worker tasks and their cleanup on the same event loop.
+        self.runner = self.enterContext(asyncio.Runner())
         from app.async_database import AsyncDatabase
         from app.search import SearchEngine, index_alias, sync_queue
         self.database = AsyncDatabase(self.path)
+        self.addCleanup(lambda: self.runner.run(self.database.close()))
         self.alias, self.queue_name = index_alias(self.path), sync_queue(self.path)
         self.engine = SearchEngine.from_environment(self.path)
+        self.addCleanup(lambda: self.runner.run(self.engine.close()))
+        self.addCleanup(lambda: self.runner.run(drop_sync_resources(self.path)))
         self.arguments = dict(q='', category='', sort='recommended', page=1, page_size=12, on_sale=False, store_id=None)
         self.task = None
 
@@ -77,31 +84,7 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
                     await self.task
                 except asyncio.CancelledError:
                     pass
-            import aio_pika
-            from elasticsearch import AsyncElasticsearch
-            es = AsyncElasticsearch(ES_URL, request_timeout=10)
-            try:
-                if await es.indices.exists_alias(name=self.alias):
-                    for index in (await es.indices.get_alias(name=self.alias)).keys():
-                        await es.indices.delete(index=index)
-                # An interrupted full_reindex can leave a target index with no alias;
-                # sweep the whole per-database namespace so tests leave no residue.
-                await es.indices.delete(index=self.alias + '-*', ignore_unavailable=True)
-            finally:
-                await es.close()
-            broker = await aio_pika.connect_robust(MQ_URL)
-            try:
-                channel = await broker.channel()
-                try:
-                    queue = await channel.declare_queue(self.queue_name, durable=True, passive=True)
-                    await queue.delete(if_empty=False, if_unused=False)
-                except aio_pika.exceptions.ChannelNotFoundEntity:
-                    pass
-            finally:
-                await broker.close()
-            await self.engine.close()
-            await self.database.close()
-        asyncio.run(cleanup())
+        self.runner.run(cleanup())
 
     async def start_worker(self):
         from app.search_sync import run_search_sync
@@ -136,7 +119,7 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
             async with self.database.connection() as connection:
                 row = (await connection.execute('SELECT COUNT(*) FROM product_sync_outbox')).fetchone()
             self.assertEqual(row[0], 0)
-        asyncio.run(scenario())
+        self.runner.run(scenario())
 
     async def has_hit(self, keyword, product_id):
         result = await self.search(q=keyword)
@@ -145,6 +128,30 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
     async def gone(self, keyword, product_id):
         result = await self.search(q=keyword)
         return result is not None and product_id not in result['ids']
+
+    def test_worker_isolates_malformed_message_then_indexes_next_product(self):
+        async def scenario():
+            import aio_pika
+            await self.start_worker()
+            await self.insert(9001, '隔离前验证商品')
+            await wait_for(lambda: self.has_hit('隔离前验证', 9001))
+            broker = await aio_pika.connect_robust(MQ_URL)
+            try:
+                channel = await broker.channel(publisher_confirms=True, on_return_raises=True)
+                invalid = await channel.declare_queue(self.queue_name + '.invalid', durable=True, passive=True)
+                body = b'\xffmalformed-sync-message'
+                await channel.default_exchange.publish(
+                    aio_pika.Message(body), routing_key=self.queue_name, mandatory=True, timeout=5)
+                isolated = await wait_for(lambda: invalid.get(fail=False, timeout=5))
+                self.assertEqual(isolated.body, body)
+                self.assertEqual(isolated.delivery_mode, aio_pika.DeliveryMode.PERSISTENT)
+                await isolated.ack()
+                await self.insert(9002, '隔离后验证商品')
+                await wait_for(lambda: self.has_hit('隔离后验证', 9002))
+                self.assertIsNone(await invalid.get(fail=False, timeout=5))
+            finally:
+                await broker.close()
+        self.runner.run(scenario())
 
     def test_reconcile_repairs_missing_documents(self):
         async def scenario():
@@ -161,7 +168,30 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
             finally:
                 await es.close()
             await wait_for(lambda: self.has_hit('对账验证', 9001))
-        asyncio.run(scenario())
+        self.runner.run(scenario())
+
+    def test_reconcile_repairs_same_version_replacement_without_consumer(self):
+        async def scenario():
+            from elasticsearch import AsyncElasticsearch
+            from app import search_sync
+
+            await self.database.initialize()
+            await self.insert(9001, '对账旧商品')
+            es = AsyncElasticsearch(ES_URL, request_timeout=10)
+            try:
+                await search_sync.full_reindex(self.database, es, self.alias)
+                self.assertTrue(await self.has_hit('对账旧商品', 9001))
+                async with self.database.connection() as connection:
+                    await connection.execute('DELETE FROM products WHERE id=9001')
+                await self.insert(9002, '对账新商品')
+                with patch.object(search_sync, 'BULK_BATCH', 5):
+                    self.assertTrue(await search_sync.reconcile_once(self.database, es, self.alias))
+                    self.assertFalse(await search_sync.reconcile_once(self.database, es, self.alias))
+                self.assertTrue(await self.has_hit('对账新商品', 9002))
+                self.assertTrue(await self.gone('对账旧商品', 9001))
+            finally:
+                await es.close()
+        self.runner.run(scenario())
 
     def test_full_reindex_swaps_alias_and_drops_old_index(self):
         async def scenario():
@@ -182,13 +212,161 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
                 self.assertEqual(count['count'], total)
             finally:
                 await es.close()
-        asyncio.run(scenario())
+        self.runner.run(scenario())
+
+    def test_overlapping_reindex_keeps_one_target_and_one_live_alias(self):
+        async def scenario():
+            from elasticsearch import AsyncElasticsearch
+            from app.search_sync import ReindexInProgress, full_reindex, reconcile_once
+            await self.database.initialize()
+            es = AsyncElasticsearch(ES_URL, request_timeout=30)
+            try:
+                previous = await full_reindex(self.database, es, self.alias)
+                update = es.indices.update_aliases
+
+                async def compete_before_swap(*, actions):
+                    with patch.object(es.indices, 'create', side_effect=AssertionError('duplicate index creation')), \
+                            self.assertRaises(ReindexInProgress):
+                        await full_reindex(self.database, es, self.alias)
+                    self.assertEqual(list((await es.indices.get_alias(name=self.alias)).keys()), [previous])
+                    return await update(actions=actions)
+
+                with patch.object(es.indices, 'update_aliases', side_effect=compete_before_swap):
+                    target = await full_reindex(self.database, es, self.alias)
+                self.assertFalse(await reconcile_once(self.database, es, self.alias))
+                self.assertEqual(list((await es.indices.get_alias(name=self.alias)).keys()), [target])
+                indices = await es.indices.get_alias(index=self.alias + '-*')
+                self.assertEqual(list(indices.keys()), [target])
+            finally:
+                await es.close()
+        self.runner.run(scenario())
+
+    def test_changes_during_rebuild_reach_new_index_even_when_checksum_matches(self):
+        async def scenario():
+            from elasticsearch import AsyncElasticsearch
+            from app import search_sync
+            from app.async_contract import transaction
+
+            es = AsyncElasticsearch(ES_URL, request_timeout=10)
+            swap = es.indices.update_aliases
+            consume = search_sync.consume_once
+            baseline = asyncio.Event()
+            delivered = asyncio.Event()
+
+            async def observe_delivery(message, *args, **kwargs):
+                ids = search_sync.parse_product_ids(message.body)
+                if 9002 in ids:
+                    delivered.set()
+                await consume(message, *args, **kwargs)
+                if 9001 in ids:
+                    baseline.set()
+
+            async def change_before_swap(*, actions):
+                # The new index has already been refreshed. Replace a version-1
+                # product with another so count and SUM(version) cannot help.
+                async with self.database.connection() as connection, transaction(connection):
+                    await connection.execute(
+                        'INSERT INTO products(id,name,subtitle,category,price,original_price,stock,image,color,'
+                        'description,version,store_id) '
+                        "SELECT 9002,'切换后商品',subtitle,category,price,original_price,stock,image,color,"
+                        'description,version,store_id '
+                        'FROM products WHERE id=9001')
+                    await connection.execute('DELETE FROM products WHERE id=9001')
+                await asyncio.wait_for(delivered.wait(), timeout=10)
+                return await swap(actions=actions)
+
+            try:
+                with patch.object(search_sync, 'consume_once', observe_delivery):
+                    await self.start_worker()
+                    await self.insert(9001, '切换前商品')
+                    await asyncio.wait_for(baseline.wait(), timeout=10)
+                    with patch.object(es.indices, 'update_aliases', change_before_swap):
+                        target = await search_sync.full_reindex(self.database, es, self.alias)
+                await wait_for(lambda: self.has_hit('切换后商品', 9002))
+                self.assertTrue(await self.gone('切换前商品', 9001))
+                self.assertEqual(list((await es.indices.get_alias(name=self.alias)).keys()), [target])
+            finally:
+                await es.close()
+        self.runner.run(scenario())
+
+    def test_unroutable_publication_keeps_outbox_then_recovers_after_queue_declaration(self):
+        async def scenario():
+            import aio_pika
+            from app.search_sync import relay_once
+            await self.database.initialize()
+            async with self.database.connection() as connection:
+                await connection.execute('DELETE FROM product_sync_outbox')
+            await self.insert(9001, '发布确认验证商品')
+            broker = await aio_pika.connect_robust(MQ_URL)
+            try:
+                channel = await broker.channel(publisher_confirms=True, on_return_raises=True)
+                with self.assertRaises(aio_pika.exceptions.DeliveryError):
+                    await relay_once(self.database, channel, self.queue_name)
+                async with self.database.connection() as connection:
+                    self.assertEqual((await connection.execute('SELECT COUNT(*) FROM product_sync_outbox')).fetchone()[0], 1)
+                queue = await channel.declare_queue(self.queue_name, durable=True)
+                self.assertEqual(await relay_once(self.database, channel, self.queue_name), 1)
+                message = await queue.get(timeout=5)
+                import json
+                self.assertEqual(json.loads(message.body), {'product_ids': [9001]})
+                await message.ack()
+                async with self.database.connection() as connection:
+                    self.assertEqual((await connection.execute('SELECT COUNT(*) FROM product_sync_outbox')).fetchone()[0], 0)
+            finally:
+                await broker.close()
+        self.runner.run(scenario())
+
+    def test_old_index_cleanup_failure_keeps_rebuilt_alias_searchable(self):
+        async def scenario():
+            from elasticsearch import AsyncElasticsearch
+            from app.search_sync import full_reindex
+            await self.database.initialize()
+            es = AsyncElasticsearch(ES_URL, request_timeout=30)
+            try:
+                previous = await full_reindex(self.database, es, self.alias)
+                remove = es.indices.delete
+                async def failed_old_cleanup(*, index):
+                    if index == previous:
+                        raise RuntimeError('fixture cleanup failure')
+                    return await remove(index=index)
+                with patch.object(es.indices, 'delete', side_effect=failed_old_cleanup):
+                    target = await full_reindex(self.database, es, self.alias)
+                self.assertEqual(list((await es.indices.get_alias(name=self.alias)).keys()), [target])
+                self.assertTrue(await es.indices.exists(index=previous))
+                self.assertGreater((await es.count(index=self.alias))['count'], 0)
+            finally:
+                await es.close()
+        self.runner.run(scenario())
+
+    def test_alias_applied_before_client_timeout_preserves_live_target(self):
+        async def scenario():
+            from elasticsearch import AsyncElasticsearch
+            from app.search_sync import full_reindex
+            await self.database.initialize()
+            es = AsyncElasticsearch(ES_URL, request_timeout=30)
+            try:
+                previous = await full_reindex(self.database, es, self.alias)
+                update = es.indices.update_aliases
+                async def applied_then_timeout(*, actions):
+                    await update(actions=actions)
+                    raise TimeoutError('fixture lost acknowledgement')
+                with patch.object(es.indices, 'update_aliases', side_effect=applied_then_timeout):
+                    with self.assertRaises(TimeoutError):
+                        await full_reindex(self.database, es, self.alias)
+                target, = (await es.indices.get_alias(name=self.alias)).keys()
+                self.assertNotEqual(target, previous)
+                self.assertTrue(await es.indices.exists(index=previous))
+                self.assertGreater((await es.count(index=self.alias))['count'], 0)
+            finally:
+                await es.close()
+        self.runner.run(scenario())
 
     def test_stdlib_http_search_uses_sync_es_client(self):
         from app.server import MallApplication
         from app.search_sync import legacy_search_sync_worker
         from tests.client import Client
         application = MallApplication(self.path)
+        self.addCleanup(application.close)
         with legacy_search_sync_worker(application.state.database):
             client = Client(application)
             with application.state.database.connection() as connection:
@@ -241,7 +419,7 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
                     response = await wait_for(check)
                 self.assertEqual(response.json()['items'][0]['id'], 9001)
                 self.assertIsNotNone(application.state.search_engine._async_client)
-        asyncio.run(scenario())
+        self.runner.run(scenario())
 
 
 if __name__ == '__main__':

@@ -117,8 +117,8 @@ async def admin_audit_logs(user, connection, q='', action='all', page=1, page_si
         clauses.append('action=?')
         parameters.append(action)
     if q:
-        clauses.append('(entity_id LIKE ? OR before_json LIKE ? OR after_json LIKE ?)')
-        pattern = '%' + q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+        clauses.append("(entity_id LIKE ? ESCAPE '\\' OR before_json LIKE ? ESCAPE '\\' OR after_json LIKE ? ESCAPE '\\')")
+        pattern = search_pattern(q)
         parameters.extend((pattern, pattern, pattern))
     where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
     total = (await connection.execute('SELECT COUNT(*) FROM audit_logs' + where, parameters)).fetchone()[0]
@@ -272,14 +272,27 @@ async def admin_products(user, connection, q='', status='all', category='', page
     return {'items': await product_data_many(rows,connection), 'total': total, 'page': page, 'page_size': page_size}
 
 
-async def admin_product(product_id, user, connection):
-    from app.shops import product_detail
+async def admin_product_row(product_id, user, connection):
+    """Read the authoritative SQL row without external detail-store access."""
     require_admin(user)
     where, args = scope_clause(user)
     row = (await connection.execute('SELECT * FROM products WHERE id=? AND ' + where, (product_id, *args))).fetchone()
     if not row:
         raise MallError(404, '商品不存在')
+    return row
+
+
+async def admin_product(product_id, user, connection):
+    from app.shops import product_detail
+    row = await admin_product_row(product_id, user, connection)
     return (await product_detail(row,connection))
+
+
+def product_audit_snapshot(row):
+    from app.mongodb import parse_params
+    snapshot = {key: row[key] for key in PRODUCT_COLUMNS if key != 'params_json'}
+    snapshot.update(id=row['id'], version=row['version'], params=parse_params(row['params_json']))
+    return snapshot
 
 
 def validate_image(image, request):
@@ -319,20 +332,16 @@ async def admin_update_product(product_id, payload, user, request, connection):
     values = asdict(payload)
     values['params_json']=json.dumps(values['params'], ensure_ascii=False)
     async with transaction(connection):
-        current=(await admin_product(product_id, user, connection))
+        current = await admin_product_row(product_id, user, connection)
         values['store_id']=store_scope(user, payload.store_id or current['store_id'])
         (await store_row(values['store_id'],connection,active=payload.is_active))
         result = (await connection.execute('UPDATE products SET ' + ','.join(column + '=?' for column in PRODUCT_COLUMNS) + ',version=version+1 WHERE id=? AND version=?',
                                     [values[column] for column in PRODUCT_COLUMNS] + [product_id, payload.version]))
         if result.rowcount != 1:
             raise MallError(409, '商品或库存已发生变化，请重新打开编辑窗口后保存')
-        after = dict(current)
-        for key in ('name','subtitle','category','price','original_price','stock','image','badge','color',
-                    'description','detail_html','is_active','store_id'):
-            after[key] = values[key]
-        after['version'] = payload.version + 1
+        after = await admin_product_row(product_id, user, connection)
         await audit_event(connection, user, request, 'product_update', 'product', product_id,
-                          {key: current.get(key) for key in after}, after)
+                          product_audit_snapshot(current), product_audit_snapshot(after))
     await mirror_params(product_id, connection)
     return (await admin_product(product_id, user, connection))
 
@@ -352,18 +361,16 @@ async def admin_product_status(product_id, payload, user, connection, request=No
     from app.shops import store_row
     require_admin(user)
     async with transaction(connection):
-        product=(await admin_product(product_id, user, connection))
+        product = await admin_product_row(product_id, user, connection)
         (await store_row(product['store_id'],connection,active=payload.is_active))
         result = (await connection.execute('UPDATE products SET is_active=?,version=version+1 WHERE id=? AND version=?',
                                     (payload.is_active, product_id, payload.version)))
         if result.rowcount != 1:
             raise MallError(409, '商品已发生变化，请刷新后重试')
         if request is not None:
-            after = dict(product)
-            after['is_active'] = payload.is_active
-            after['version'] = payload.version + 1
+            after = await admin_product_row(product_id, user, connection)
             await audit_event(connection, user, request, 'product_status', 'product', product_id,
-                              {key: product.get(key) for key in after}, after)
+                              product_audit_snapshot(product), product_audit_snapshot(after))
     return (await admin_product(product_id, user, connection))
 
 

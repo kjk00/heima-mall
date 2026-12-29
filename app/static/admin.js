@@ -298,7 +298,7 @@ async function loadCurrent({explicit = false} = {}) {
   }
   if (state.section === 'audit') {
     const sequence = ++requestSequence; $('#admin-refresh').disabled = true; const target = $('#audit-table'); target.innerHTML = emptyRow(6,'正在加载…');
-    try { const result = await api('/admin/audit-logs?' + new URLSearchParams(state.filters.audit)); if (sequence !== requestSequence || !state.user) return; target.innerHTML = result.items.length ? result.items.map(item => `<tr><td>${escapeHTML(item.created_at)}</td><td>${item.actor_id}</td><td>${escapeHTML(item.action)}</td><td>${escapeHTML(item.entity_type)} #${escapeHTML(item.entity_id)}</td><td class="log-message">${escapeHTML(item.trace_id || '—')}</td><td class="log-message"><div>前：${escapeHTML(item.before_json)}</div><div>后：${escapeHTML(item.after_json)}</div></td></tr>`).join('') : emptyRow(6,'暂时没有符合条件的审计记录'); pagination('audit',result); } catch (error) { if (sequence === requestSequence && state.user) target.innerHTML = emptyRow(6,friendlyError(error),true); } finally { if (sequence === requestSequence) $('#admin-refresh').disabled = false; } return;
+    try { const result = await api('/admin/audit-logs?' + new URLSearchParams(state.filters.audit)); if (sequence !== requestSequence || !state.user) return; const lastPage = Math.max(1,Math.ceil(result.total / result.page_size)); if (result.page > lastPage) { state.filters.audit.page = lastPage; await loadCurrent(); return; } target.innerHTML = result.items.length ? result.items.map(item => `<tr><td>${escapeHTML(item.created_at)}</td><td>${item.actor_id}</td><td>${escapeHTML(item.action)}</td><td>${escapeHTML(item.entity_type)} #${escapeHTML(item.entity_id)}</td><td class="log-message">${escapeHTML(item.trace_id || '—')}</td><td class="log-message"><div>前：${escapeHTML(item.before_json)}</div><div>后：${escapeHTML(item.after_json)}</div></td></tr>`).join('') : emptyRow(6,'暂时没有符合条件的审计记录'); pagination('audit',result); } catch (error) { if (sequence === requestSequence && state.user) target.innerHTML = emptyRow(6,friendlyError(error),true); } finally { if (sequence === requestSequence) $('#admin-refresh').disabled = false; } return;
   }
   if (state.section === 'logs') {
     const sequence = ++requestSequence;
@@ -308,6 +308,8 @@ async function loadCurrent({explicit = false} = {}) {
     try {
       const result = await api('/admin/logs?' + new URLSearchParams(state.filters.logs));
       if (sequence !== requestSequence || !state.user) return;
+      const lastPage = Math.max(1,Math.ceil(result.total / result.page_size));
+      if (result.page > lastPage) { state.filters.logs.page = lastPage; await loadCurrent(); return; }
       target.innerHTML = result.items.length ? result.items.map(item => `<tr><td>${escapeHTML(item.timestamp)}</td><td><span class="status ${item.level === 'WARNING' ? 'pending' : 'cancelled'}">${escapeHTML(item.level)}</span></td><td>${escapeHTML(item.logger)}</td><td class="log-message">${escapeHTML(item.message)}</td></tr>`).join('') : emptyRow(4,'暂时没有符合条件的日志');
       pagination('logs',result);
       $('#last-refreshed').textContent = `更新于 ${new Date().toLocaleTimeString('zh-CN',{hour12:false})}`;

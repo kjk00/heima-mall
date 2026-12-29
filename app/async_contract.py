@@ -1,5 +1,9 @@
 """Small async connection contract shared by ASGI and the legacy WSGI adapter."""
 from contextlib import asynccontextmanager
+from itertools import batched
+
+
+PRODUCT_LOCK_BATCH_SIZE = 200
 
 
 class SyncDatabaseAdapter:
@@ -56,8 +60,14 @@ class SyncConnectionAdapter:
 
     async def lock_products(self, product_ids):
         if hasattr(self.connection, 'begin_transaction'):
-            return {product_id: self.connection.execute('SELECT id FROM products WHERE id=? FOR UPDATE',
-                    (product_id,)).fetchone() for product_id in sorted(set(product_ids))}
+            identifiers = sorted(set(product_ids))
+            products = dict.fromkeys(identifiers)
+            for batch in batched(identifiers, PRODUCT_LOCK_BATCH_SIZE):
+                placeholders = ','.join('?' for _ in batch)
+                rows = self.connection.execute(
+                    f'SELECT id FROM products WHERE id IN ({placeholders}) ORDER BY id FOR UPDATE', batch).fetchall()
+                products.update((row['id'], row) for row in rows)
+            return products
         return {}
 
 

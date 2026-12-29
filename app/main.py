@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -33,7 +33,7 @@ from app.request_client import request_scheme
 from app.search import SearchEngine, sync_enabled
 from app.resilience import RuntimeHealth, run_storage_recovery, run_runtime_monitor, monitor_settings, stop_workers
 from app.logging_buffer import install_log_buffer, remove_log_buffer
-from app.logging_buffer import restore_trace_id, set_trace_id
+from app.logging_buffer import normalize_trace_id, restore_trace_id, set_trace_id
 from app.schemas import (AdminProductInput, AdminProductUpdateInput, CartInput, CheckoutInput,
                          ImageUploadInput, LoginInput, ProductStatusInput, QuantityInput,
                          RegisterInput, ShipmentInput, UserStatusInput)
@@ -93,8 +93,21 @@ def create_app(database_path: str | Path | None=None):
         sync_task = None
         media_task = None
         monitor_task = None
-        log_runtime = install_log_buffer(application)
-        try:
+        async with AsyncExitStack() as resources:
+            log_runtime = install_log_buffer(application)
+            async def close_log_runtime():
+                await asyncio.to_thread(remove_log_buffer, log_runtime)
+                application.state.log_buffer = None
+            resources.push_async_callback(close_log_runtime)
+            resources.push_async_callback(database.close)
+            resources.push_async_callback(asyncio.to_thread, application.state.photo_search.close)
+            if search_engine is not None:
+                resources.push_async_callback(search_engine.close)
+            resources.push_async_callback(catalog_cache.close)
+            resources.push_async_callback(application.state.session_store.close)
+            async def close_workers():
+                await stop_workers(monitor_task, media_task, sync_task, expiration_task)
+            resources.push_async_callback(close_workers)
             await database.initialize()
             await expire_orders_once(database)
             runtime_health.success('order_expiration', expired=0)
@@ -111,25 +124,6 @@ def create_app(database_path: str | Path | None=None):
             monitor_task = asyncio.create_task(run_runtime_monitor(database, runtime_health, thresholds=monitor_thresholds))
             runtime_health.watch('runtime_monitor', monitor_task)
             yield
-        finally:
-            await stop_workers(monitor_task, media_task, sync_task, expiration_task)
-            try:
-                try:
-                    await application.state.session_store.close()
-                finally:
-                    await catalog_cache.close()
-            finally:
-                try:
-                    if search_engine is not None:
-                        await search_engine.close()
-                finally:
-                    try:
-                        await asyncio.to_thread(application.state.photo_search.close)
-                    finally:
-                        try:
-                            await database.close()
-                        finally:
-                            remove_log_buffer(log_runtime)
     application = FastAPI(title='黑马商城 API', version='2.0.0', lifespan=lifespan, docs_url=None, redoc_url=None, description='商品、用户、购物车和订单接口。金额单位：人民币分。支付仅用于演示。')
     application.openapi = openapi_document
     application.add_middleware(RequestGuard)
@@ -181,9 +175,8 @@ def create_app(database_path: str | Path | None=None):
     @application.middleware('http')
     async def protect_requests(request: Request, call_next):
         request.state.request_id = secrets.token_hex(12)
-        request.state.trace_id = request.headers.get('x-trace-id', '')
-        if not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', request.state.trace_id):
-            request.state.trace_id = secrets.token_hex(16)
+        traces = request.headers.getlist('x-trace-id')
+        request.state.trace_id = normalize_trace_id(traces[0] if len(traces) == 1 else None)
         previous_trace = set_trace_id(request.state.trace_id)
         started = time.monotonic()
         def secure(response):
@@ -195,6 +188,9 @@ def create_app(database_path: str | Path | None=None):
             response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
             if request.url.path.startswith('/api/'):
                 response.headers['Cache-Control'] = 'no-store'
+                log = LOGGER.warning if response.status_code >= 500 else LOGGER.info
+                log('request_completed request_id=%s method=%s status=%s duration_ms=%s',
+                    request.state.request_id, request.method, response.status_code, round((time.monotonic()-started)*1000))
             return response
         try:
             response = None
@@ -225,16 +221,11 @@ def create_app(database_path: str | Path | None=None):
                     request.state.request_id, type(error).__name__)
                 response = JSONResponse({'detail': '服务暂时不可用，请稍后重试',
                     'request_id': request.state.request_id}, status_code=500)
+            return secure(response)
         finally:
             if locals().get('acquired', False):
                 admission.release()
             restore_trace_id(previous_trace)
-        if response is None:
-            response = JSONResponse({'detail': '服务暂时不可用，请稍后重试'}, status_code=503)
-        if response.status_code >= 500:
-            LOGGER.warning('request_unavailable request_id=%s status=%s duration_ms=%s',
-                request.state.request_id, response.status_code, round((time.monotonic()-started)*1000))
-        return secure(response)
 
     @application.get('/', include_in_schema=False)
     async def storefront(request: Request):

@@ -2,12 +2,13 @@ import logging
 import json
 import os
 from pathlib import Path
+from queue import Full
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.logging_buffer import RecentLogHandler
+from app.logging_buffer import LoggingRuntime, RecentLogHandler
 from app.admin import admin_system_logs
 from app.logging_buffer import JsonFormatter, _redact, current_trace_id, restore_trace_id, set_trace_id
 from app.errors import MallError
@@ -17,6 +18,25 @@ from tests.client import Client
 
 
 class RecentLogHandlerTests(unittest.TestCase):
+    def test_shutdown_drains_a_full_queue_and_allows_restart(self):
+        runtime = LoggingRuntime()
+        record = logging.makeLogRecord({'name': 'app.shutdown', 'levelno': logging.INFO, 'msg': 'queued'})
+        runtime.acquire()
+        runtime.queue_handler.handle(record)
+        # Simulate saturation: a new log can be dropped, the stop signal cannot.
+        with patch.object(runtime.queue, 'put_nowait', side_effect=Full):
+            try:
+                runtime.queue_handler.handle(record)
+            finally:
+                runtime.release()
+        self.assertFalse(runtime.started)
+        self.assertEqual(runtime.buffer.page(q='queued')['total'], 1)
+        runtime.acquire()
+        try:
+            self.assertIn(runtime.queue_handler, logging.getLogger().handlers)
+        finally:
+            runtime.release()
+
     def test_keeps_a_bounded_newest_first_page_and_filters(self):
         handler = RecentLogHandler(capacity=2)
         logger = logging.getLogger('app.test_logging_buffer')

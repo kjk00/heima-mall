@@ -116,6 +116,7 @@ class ProductContentServicesTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / 'content.db'
+        self.enterContext(patch('app.search_sync.REINDEX_LOCK_DIR', self.path.parent / 'locks'))
         self.bucket = 'heima-test-' + secrets.token_hex(6)
         self.env = patch.dict(os.environ, {
             'DATABASE_BACKEND': 'sqlite', 'REDIS_URL': '', 'RABBITMQ_URL': '',

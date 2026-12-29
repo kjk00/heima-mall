@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import date
 from decimal import Decimal
+from itertools import batched
 import os
 from pathlib import Path
 import secrets
@@ -13,6 +14,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.database import Database
+from app.async_contract import PRODUCT_LOCK_BATCH_SIZE
 from app.refund_status import REFUND_STATUS_BACKFILL, REFUND_STATUS_VALUES
 from app.mysql import (MySQLDatabase, Row, translate_sql, SESSION_ADDITIONS,
                        SYSTEM_SETTINGS_COLUMNS_SQL, system_settings_migrations)
@@ -145,10 +147,12 @@ class AsyncConnection:
     async def lock_products(self, product_ids):
         from sqlalchemy import select
         from app.models import Product
-        products = {}
-        for product_id in sorted(set(product_ids)):
-            products[product_id] = await self.session.scalar(select(Product).where(Product.id == product_id)
+        identifiers = sorted(set(product_ids))
+        products = dict.fromkeys(identifiers)
+        for batch in batched(identifiers, PRODUCT_LOCK_BATCH_SIZE):
+            result = await self.session.execute(select(Product).where(Product.id.in_(batch)).order_by(Product.id)
                 .with_for_update().execution_options(populate_existing=True))
+            products.update((product.id, product) for product in result.scalars().all())
         return products
 
 

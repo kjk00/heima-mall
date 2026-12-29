@@ -1,5 +1,6 @@
 """No real database, environment files, object store or production media are used."""
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -222,6 +223,20 @@ class BackupRecoveryTests(unittest.TestCase):
         self.assertTrue(result['replica_verified'])
         self.assertEqual(backup.verify_backup(replica / snapshot.name), backup.verify_backup(snapshot))
 
+    def test_retention_skips_bad_timestamps_and_compares_offsets_as_instants(self):
+        now = datetime.now(timezone.utc)
+        invalid, _ = self.create()
+        future, _ = self.create()
+        older, _ = self.create()
+        timestamps = [(invalid, 'invalid'), (future, (now + timedelta(days=1)).isoformat()),
+                      (older, (now - timedelta(hours=1)).astimezone(timezone(timedelta(hours=8))).isoformat())]
+        for snapshot, value in timestamps:
+            manifest = backup.read_manifest(snapshot)
+            (snapshot / 'manifest.json').write_text(json.dumps(manifest | {'created_at': value}))
+        latest, _ = self.create(keep=1)
+        self.assertTrue(all(path.exists() for path in (latest, invalid, future)))
+        self.assertFalse(older.exists())
+
     def test_failed_replica_keeps_local_backup_and_skips_retention(self):
         old, _ = self.create()
         replica = self.root / 'replica'
@@ -245,6 +260,13 @@ class BackupRecoveryTests(unittest.TestCase):
         backup.private_directory(directory)
         for path in (directory, directory.parent, directory.parent.parent):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+
+    def test_connect_timeout_is_scoped_to_mysql_group_for_mysqldump_compatibility(self):
+        with backup.credential_file(self.source) as path:
+            text = path.read_text(encoding='utf-8')
+        client_part, mysql_part = text.split('\n[mysql]\n')
+        self.assertNotIn('connect-timeout', client_part)
+        self.assertIn('connect-timeout=5', mysql_part)
 
     def test_server_switch_during_dump_never_publishes(self):
         with patch.object(backup, 'server_uuid', side_effect=[SOURCE_UUID, TARGET_UUID]):
@@ -325,6 +347,111 @@ class BackupRecoveryTests(unittest.TestCase):
             self.assertEqual(backup.main(['verify', '--backup', str(snapshot)]), 0)
         self.assertEqual(json.loads(output.getvalue())['status'], 'verified')
         self.assertFalse(self.process.called)
+
+    def check_latest(self, *options, success=True):
+        output, errors = io.StringIO(), io.StringIO()
+        args = ['check-latest', '--destination', str(self.destination), '--source-uuid', SOURCE_UUID,
+                '--source-database', 'synthetic_shop', '--max-age-seconds', '3600', *options]
+        self.process.reset_mock()
+        with redirect_stdout(output), redirect_stderr(errors):
+            self.assertEqual(backup.main(args), 0 if success else 1, errors.getvalue())
+        self.process.assert_not_called()
+        self.assertEqual(errors.getvalue() if success else output.getvalue(), '')
+        message = output.getvalue() if success else errors.getvalue()
+        self.assertNotIn(SYNTHETIC_PASSWORD, message)
+        self.assertNotIn(str(self.root), message)
+        result = json.loads(message)
+        self.assertEqual(result['status'], 'backup-healthy' if success else 'failed')
+        return result
+
+    def test_latest_is_read_only_and_scoped_to_instance_and_database(self):
+        self.check_latest(success=False)
+        self.assertFalse(self.destination.exists())
+        snapshot, _ = self.create()
+        self.identity = TARGET_UUID
+        self.create()
+        self.identity = SOURCE_UUID
+        self.source.name = 'other_shop'
+        self.create()
+        (self.destination / '.partial-backup-in-progress').mkdir()
+        before = {p: p.stat().st_mtime_ns for p in self.destination.rglob('*')}
+        result = self.check_latest()
+        self.assertEqual(result['snapshot'], snapshot.name)
+        self.assertEqual(result['files'], 2)
+        self.assertFalse(result['replica_verified'])
+        self.assertEqual(before, {p: p.stat().st_mtime_ns for p in self.destination.rglob('*')})
+        self.check_latest('--source-database', 'absent', success=False)
+
+    def test_latest_uses_manifest_time_and_rejects_invalid_future_and_stale_snapshots(self):
+        snapshot, _ = self.create()
+        path = snapshot / 'manifest.json'
+        manifest = backup.read_manifest(snapshot)
+        now = datetime.now(timezone.utc)
+        for value in (None, 'invalid', now.replace(tzinfo=None).isoformat(),
+                      (now + timedelta(days=1)).isoformat(), (now - timedelta(hours=2)).isoformat()):
+            with self.subTest(value=value):
+                path.write_text(json.dumps(manifest | {'created_at': value}))
+                self.assertIn('时间', self.check_latest(success=False)['detail'])
+        offset_time = (now - timedelta(minutes=5)).astimezone(timezone(timedelta(hours=8)))
+        path.write_text(json.dumps(manifest | {'created_at': offset_time.isoformat()}))
+        self.assertGreaterEqual(self.check_latest()['age_seconds'], 300)
+        newer, _ = self.create()
+        self.assertEqual(self.check_latest()['snapshot'], newer.name)
+        (newer / 'database.sql').write_bytes(b'broken')
+        self.assertIn('校验失败', self.check_latest(success=False)['detail'])
+        (newer / 'manifest.json').write_text('{"format":"bad","format":"' + backup.FORMAT + '"}')
+        self.assertIn('清单', self.check_latest(success=False)['detail'])
+
+    def test_latest_rechecks_publication_after_hashing(self):
+        snapshot, _ = self.create()
+        verify = backup.verify_backup
+
+        def publish_during_check(path):
+            manifest = verify(path)
+            next_path = self.destination / 'backup-20300101T000000Z-ffffffffffff'
+            backup.copy_tree(snapshot, next_path)
+            updated = manifest | {'created_at': (backup.completion_time(manifest) + timedelta(seconds=1)).isoformat()}
+            (next_path / 'manifest.json').write_text(json.dumps(updated))
+            return manifest
+
+        with patch.object(backup, 'verify_backup', side_effect=publish_during_check):
+            self.assertIn('重试', self.check_latest(success=False)['detail'])
+
+    def test_latest_checks_object_coverage_and_space_thresholds(self):
+        snapshot, _ = self.create(local_media_only=True)
+        self.assertIn('对象存储', self.check_latest('--require-object-store', success=False)['detail'])
+        with patch.object(backup.shutil, 'disk_usage', return_value=SimpleNamespace(free=500)):
+            self.assertEqual(self.check_latest('--min-free-bytes', '500')['free_bytes'], {'primary': 500})
+            self.assertIn('空间不足', self.check_latest('--min-free-bytes', '501', success=False)['detail'])
+        for option, value in (('--min-free-bytes', '-1'), ('--max-age-seconds', '0'), ('--source-uuid', 'bad')):
+            with self.subTest(option=option):
+                self.check_latest(option, value, success=False)
+        manifest = backup.read_manifest(snapshot)
+        manifest['media']['object_store'] = {'coverage': 'configured-bucket-current-objects', 'objects': 1}
+        (snapshot / 'manifest.json').write_text(json.dumps(manifest))
+        self.assertIn('文件数量', self.check_latest('--require-object-store', success=False)['detail'])
+
+    def test_latest_requires_verified_matching_replica_and_live_mount(self):
+        replica = self.root / 'replica'
+        replica.mkdir()
+        args = ['--replica-mount', str(replica), '--min-free-bytes', '100']
+        with patch.object(backup.os.path, 'ismount', return_value=True):
+            self.create(replica=replica)
+            latest, _ = self.create()
+            self.assertIn('副本缺失', self.check_latest(*args, success=False)['detail'])
+            backup.replicate(latest, replica)
+            self.assertTrue(self.check_latest(*args)['replica_verified'])
+            with patch.object(backup.os.path, 'ismount', side_effect=[True, False]):
+                self.assertIn('挂载', self.check_latest(*args, success=False)['detail'])
+            with patch.object(backup.shutil, 'disk_usage', side_effect=[SimpleNamespace(free=500), SimpleNamespace(free=99)]):
+                self.assertIn('副本挂载点', self.check_latest(*args, success=False)['detail'])
+            copy = replica / latest.name
+            manifest = backup.read_manifest(copy)
+            (copy / 'manifest.json').write_text(json.dumps(manifest | {'source_database': 'another'}))
+            self.assertIn('清单不一致', self.check_latest(*args, success=False)['detail'])
+            (copy / 'database.sql').write_bytes(b'broken')
+            self.assertIn('校验失败', self.check_latest(*args, success=False)['detail'])
+        self.assertIn('挂载', self.check_latest(*args, success=False)['detail'])
 
     def test_client_errors_and_option_escaping_do_not_echo_secrets(self):
         with patch.object(backup.subprocess, 'run', side_effect=subprocess.TimeoutExpired(

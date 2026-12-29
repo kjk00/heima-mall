@@ -5,6 +5,7 @@ Conditional writes also protect inventory and single-use coupon reservations.
 """
 import secrets
 import time
+from itertools import batched
 
 from app import logic, features
 from app.async_contract import transaction
@@ -83,16 +84,23 @@ class Commerce:
                 if (store_id != existing['store_id'] or existing['request_hash']
                         and existing['request_hash'] != checkout_fingerprint(payload, store_id)):
                     raise MallError(409, '幂等键已用于不同的下单请求')
-                return await self.owned_order(connection, existing['id'], user['id'])
-            items = (await connection.execute('SELECT product_id,quantity FROM cart_items '
-                'WHERE user_id=? ORDER BY product_id', (user['id'],))).fetchall()
+                order = await self.owned_order(connection, existing['id'], user['id'])
+                if await expire_locked_order(connection, order):
+                    return await logic.order_data(connection, existing['id'], user['id'])
+                return order
+            cart_scope = ' AND p.store_id=?' if payload.store_id is not None else ''
+            cart_args = (user['id'], payload.store_id) if payload.store_id is not None else (user['id'],)
+            items = (await connection.execute('SELECT c.product_id,c.quantity FROM cart_items c '
+                'JOIN products p ON p.id=c.product_id WHERE c.user_id=?' + cart_scope + ' ORDER BY c.product_id',
+                cart_args)).fetchall()
             if not items:
-                raise MallError(400, '购物车为空，请先选购商品')
+                raise MallError(400, '所选店铺的购物车为空' if payload.store_id is not None else '购物车为空，请先选购商品')
             # Acquire every product lock in deterministic order before catalog writes.
             await connection.lock_products(item['product_id'] for item in items)
             products = (await connection.execute('SELECT p.*,c.quantity FROM cart_items c '
-                'JOIN products p ON p.id=c.product_id WHERE c.user_id=? ORDER BY p.id', (user['id'],))).fetchall()
-            if len(products) != len(items):
+                'JOIN products p ON p.id=c.product_id WHERE c.user_id=?' + cart_scope + ' ORDER BY p.id',
+                cart_args)).fetchall()
+            if [row['id'] for row in products] != [item['product_id'] for item in items]:
                 raise MallError(409, '购物车商品已发生变化，请重新结算')
             store_ids = {item['store_id'] for item in products}
             if payload.store_id is None and len(store_ids) > 1:
@@ -131,9 +139,13 @@ class Commerce:
                     'WHERE id=? AND is_active=1 AND stock>=?', (item['quantity'], item['id'], item['quantity']))
                 if changed.rowcount != 1:
                     raise MallError(409, f"{item['name']} 库存不足或已下架")
-                await connection.execute('INSERT INTO order_items(order_id,product_id,name,image,price,quantity) '
-                    'VALUES (?,?,?,?,?,?)', (order_id, item['id'], item['name'], item['image'], item['price'], item['quantity']))
-                await connection.execute('DELETE FROM cart_items WHERE user_id=? AND product_id=?', (user['id'], item['id']))
+            for batch in batched(rows, 200):
+                await connection.executemany('INSERT INTO order_items(order_id,product_id,name,image,price,quantity) '
+                    'VALUES (?,?,?,?,?,?)', [(order_id, item['id'], item['name'], item['image'], item['price'], item['quantity'])
+                                           for item in batch])
+                placeholders = ','.join('?' for _ in batch)
+                await connection.execute(f'DELETE FROM cart_items WHERE user_id=? AND product_id IN ({placeholders})',
+                                         (user['id'], *(item['id'] for item in batch)))
             if payload.save_address and not payload.address_id and not (await connection.execute(
                 'SELECT 1 FROM addresses WHERE user_id=? AND recipient=? AND phone=? AND address=?',
                 (user['id'], payload.recipient, payload.phone, payload.address))).fetchone():
@@ -152,15 +164,19 @@ class Commerce:
                 if order['status'] == 'cancelled':
                     raise MallError(409, EXPIRED_MESSAGE if order['is_expired'] else '订单已取消，无法支付')
                 if order['status'] == 'pending':
-                    await connection.lock_products(item['product_id'] for item in order['items'])
-                    await store_row(order['store_id'], connection, active=True)
-                    # Waiting for product locks can cross the payment deadline.
-                    expired = await expire_locked_order(connection, order)
+                    items = sorted(order['items'], key=lambda row: row['product_id'])
+                    await connection.lock_products(item['product_id'] for item in items)
+                    store = await store_row(order['store_id'], connection)
+                    # The lock or store lookup may cross the deadline. Expiry must
+                    # commit even if the store has stopped accepting payments.
+                    expired = await expire_locked_order(connection, order, locked_items=items)
                     if not expired:
+                        if not store['is_active']:
+                            raise MallError(409, '店铺已暂停营业')
                         changed = await connection.execute("UPDATE orders SET status='paid' WHERE id=? AND status='pending'", (order_id,))
                         if changed.rowcount != 1:
                             raise MallError(409, '订单状态已变化，请刷新后重试')
-                        for item in sorted(order['items'], key=lambda row: row['product_id']):
+                        for item in items:
                             await connection.execute('UPDATE products SET sales=sales+?,version=version+1 WHERE id=?',
                                                      (item['quantity'], item['product_id']))
                         await features.tracking_event(connection, order_id, 'awaiting', '支付成功，等待店铺处理')
@@ -178,13 +194,15 @@ class Commerce:
                 raise MallError(409, '订单正在退款或已退款')
             if order['status'] == 'paid':
                 raise MallError(409, '已支付订单暂不支持取消')
-            expired = await expire_locked_order(connection, order)
-            if not expired and order['status'] == 'pending':
-                await connection.lock_products(item['product_id'] for item in order['items'])
+            if order['status'] == 'pending':
+                items = sorted(order['items'], key=lambda row: row['product_id'])
+                await connection.lock_products(item['product_id'] for item in items)
+                if await expire_locked_order(connection, order, locked_items=items):
+                    return await logic.order_data(connection, order_id, user['id'])
                 changed = await connection.execute("UPDATE orders SET status='cancelled' WHERE id=? AND status='pending'", (order_id,))
                 if changed.rowcount != 1:
                     raise MallError(409, '订单状态已变化，请刷新后重试')
-                for item in sorted(order['items'], key=lambda row: row['product_id']):
+                for item in items:
                     await connection.execute('UPDATE products SET stock=stock+?,version=version+1 WHERE id=?',
                                              (item['quantity'], item['product_id']))
                 await connection.execute('UPDATE user_coupons SET used_order_id=NULL WHERE used_order_id=?', (order_id,))

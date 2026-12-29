@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from contextvars import ContextVar
 import json
 import logging
+import re
 from logging.handlers import QueueHandler, QueueListener
 from queue import Full, Queue
 import secrets
@@ -13,6 +14,10 @@ import sys
 
 TRACE_FIELD = 'trace_id'
 TRACE_CONTEXT = ContextVar('heima_trace_id', default=None)
+
+
+def normalize_trace_id(value):
+    return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{8,64}', value) else secrets.token_hex(16)
 
 
 def current_trace_id():
@@ -114,6 +119,12 @@ class NonBlockingQueueHandler(QueueHandler):
             pass
 
 
+class DrainingQueueListener(QueueListener):
+    def enqueue_sentinel(self):
+        # Producers are detached at shutdown. Wait for space behind pending logs.
+        self.queue.put(self._sentinel)
+
+
 class LoggingRuntime:
     def __init__(self, capacity=2000):
         self.buffer = RecentLogHandler(capacity)
@@ -123,16 +134,21 @@ class LoggingRuntime:
         self.queue = Queue(maxsize=10000)
         self.queue_handler = NonBlockingQueueHandler(self.queue)
         self.queue_handler.addFilter(TraceFilter())
-        self.listener = QueueListener(self.queue, self.buffer, self.stream, respect_handler_level=True)
+        self.listener = DrainingQueueListener(self.queue, self.buffer, self.stream, respect_handler_level=True)
         self.references = 0
         self.lock = threading.Lock()
         self.started = False
+        self._previous_root_level = None
 
     def acquire(self):
         with self.lock:
             self.references += 1
             if not self.started:
-                logging.getLogger().addHandler(self.queue_handler)
+                root = logging.getLogger()
+                self._previous_root_level = root.level
+                if root.level > logging.INFO:
+                    root.setLevel(logging.INFO)
+                root.addHandler(self.queue_handler)
                 self.listener.start()
                 self.started = True
         return self.buffer
@@ -141,9 +157,13 @@ class LoggingRuntime:
         with self.lock:
             self.references = max(0, self.references - 1)
             if self.references == 0 and self.started:
-                logging.getLogger().removeHandler(self.queue_handler)
+                root = logging.getLogger()
+                root.removeHandler(self.queue_handler)
                 self.listener.stop()
                 self.started = False
+                if self._previous_root_level is not None:
+                    root.setLevel(self._previous_root_level)
+                    self._previous_root_level = None
 
 
 _RUNTIME = LoggingRuntime()

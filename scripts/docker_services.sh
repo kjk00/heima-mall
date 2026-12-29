@@ -19,27 +19,7 @@ case "${1:-}" in
     docker compose ps --format '{{.Name}}\t{{.State}}\t{{.Health}}\t{{.Ports}}'
     ;;
   reindex)
-    # Rebuild the Elasticsearch index for the real catalog from MySQL.
-    .venv/bin/python - <<'PY'
-import asyncio, os
-from app.config import load_environment
-load_environment()
-from app.async_database import AsyncDatabase
-from app.search import index_alias
-from app.search_sync import full_reindex
-from elasticsearch import AsyncElasticsearch
-async def main():
-    db = AsyncDatabase()
-    alias = index_alias(db.path)
-    es = AsyncElasticsearch(os.environ['ELASTICSEARCH_URL'], request_timeout=60)
-    try:
-        await full_reindex(db, es, alias)
-        print('reindexed', alias, (await es.count(index=alias))['count'], 'docs')
-    finally:
-        await es.close()
-        await db.close()
-asyncio.run(main())
-PY
+    exec .venv/bin/python scripts/reindex_search.py
     ;;
   rollback)
     # Native services were uninstalled; rolling back means reinstalling and

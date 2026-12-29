@@ -1,5 +1,6 @@
 """ES搜索路由与outbox同步链路单元测试：全部使用可控stub，不依赖真实ES/RabbitMQ。"""
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from app import logic, search, search_sync
 from app.async_contract import SyncConnectionAdapter, SyncDatabaseAdapter
@@ -130,10 +131,11 @@ class FakeExchange:
     def __init__(self, fail=False):
         self.published, self.fail = [], fail
 
-    async def publish(self, message, routing_key):
+    async def publish(self, message, routing_key, *, mandatory=True, timeout=None):
         if self.fail:
             raise RuntimeError('broker不可用')
         self.published.append((json.loads(message.body), routing_key, message.delivery_mode))
+        return FakeBasic.Ack()
 
 
 class FakeChannel:
@@ -156,6 +158,47 @@ class FakeDeliveryMode:
     PERSISTENT = 2
 
 
+class FakeBasic:
+    class Ack:
+        pass
+
+    class Nack:
+        pass
+
+
+class FakeQueue:
+    def __init__(self, *messages):
+        self.messages = messages
+
+    @asynccontextmanager
+    async def iterator(self):
+        yield self
+
+    async def __aiter__(self):
+        for message in self.messages:
+            yield message
+
+
+def incoming_message(body):
+    return types.SimpleNamespace(body=body, ack=AsyncMock(), nack=AsyncMock())
+
+
+@asynccontextmanager
+async def hold_alias_until_waiting(operation):
+    """Pause the first lock retry so the test controls when the owner finishes."""
+    waiting, resume = asyncio.Event(), asyncio.Event()
+
+    async def backoff(delay):
+        waiting.set()
+        await resume.wait()
+
+    with search_sync.reindex_lock('alias-test'), patch('asyncio.sleep', backoff):
+        task = asyncio.create_task(operation)
+        await asyncio.wait_for(waiting.wait(), 2)
+        yield task
+    resume.set()
+
+
 class FakeAioPika(types.ModuleType):
     DeliveryMode = FakeDeliveryMode
 
@@ -169,10 +212,13 @@ class RelayAndConsumerTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / 'relay.db'
+        self.enterContext(patch.object(search_sync, 'REINDEX_LOCK_DIR', self.path.parent / 'locks'))
         self.environment = patch.dict(os.environ, SYNC_ENV)
         self.environment.start()
         self.addCleanup(self.environment.stop)
-        self.modules = patch.dict(sys.modules, {'aio_pika': FakeAioPika('aio_pika')})
+        commands = types.ModuleType('pamqp.commands')
+        commands.Basic = FakeBasic
+        self.modules = patch.dict(sys.modules, {'aio_pika': FakeAioPika('aio_pika'), 'pamqp.commands': commands})
         self.modules.start()
         self.addCleanup(self.modules.stop)
         self.database = LegacyDatabase(self.path)
@@ -239,51 +285,143 @@ class RelayAndConsumerTests(unittest.TestCase):
         self.assertEqual(actions[2], {'delete': {'_index': 'alias-test', '_id': 9999}})
 
     def test_consumer_loop_acks_success_and_nacks_failure(self):
-        class FakeMessage:
-            def __init__(self, body):
-                self.body, self.acked, self.nacked = body, False, False
-
-            async def ack(self):
-                self.acked = True
-
-            async def nack(self, requeue):
-                self.nacked = requeue
-
-        class FakeIterator:
-            def __init__(self, messages):
-                self.messages = iter(messages)
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                try:
-                    return next(self.messages)
-                except StopIteration:
-                    raise StopAsyncIteration
-
-        class FakeQueue:
-            def __init__(self, messages):
-                self.messages = messages
-
-            def iterator(self):
-                return FakeIterator(self.messages)
-
-        good = FakeMessage(json.dumps({'product_ids': []}).encode())
-        bad = FakeMessage(json.dumps({'product_ids': []}).encode())
+        good = incoming_message(b'{"product_ids":[9001]}')
+        bad = incoming_message(good.body)
         es = FakeES()
-        run(search_sync.consumer_loop(FakeQueue([good]), self.database, es, 'alias-test'))
-        self.assertTrue(good.acked)
-        with patch.object(search_sync, 'consume_once', side_effect=RuntimeError('ES故障')):
-            run(search_sync.consumer_loop(FakeQueue([bad]), self.database, es, 'alias-test'))
-        self.assertTrue(bad.nacked)
-        self.assertFalse(bad.acked)
+        run(search_sync.consumer_loop(FakeQueue(good), self.database, es, 'alias-test'))
+        good.ack.assert_awaited_once_with()
+        with patch.object(search_sync, 'consume_once', side_effect=RuntimeError('ES故障')), patch('asyncio.sleep'):
+            run(search_sync.consumer_loop(FakeQueue(bad), self.database, es, 'alias-test'))
+        bad.nack.assert_awaited_once_with(requeue=True)
+        bad.ack.assert_not_awaited()
+
+    def test_consumer_waits_for_reindex_then_reads_latest_sql_before_ack(self):
+        with self.database.database.connection() as connection:
+            insert_product(connection, 9001, '重建前商品')
+        malformed = incoming_message(b'{}')
+        message = incoming_message(b'{"product_ids":[9001]}')
+        channel = FakeChannel()
+
+        async def write_while_locked(operations):
+            message.ack.assert_not_awaited()
+            with self.assertRaises(search_sync.ReindexInProgress):
+                await search_sync.full_reindex(None, None, 'alias-test')
+            return {'errors': False}
+
+        es = types.SimpleNamespace(bulk=AsyncMock(side_effect=write_while_locked))
+
+        async def scenario():
+            consume = search_sync.consumer_loop(FakeQueue(malformed, message), self.database, es, 'alias-test',
+                                                channel=channel, invalid_queue='fixture.invalid')
+            with patch.object(self.database, 'connection', wraps=self.database.connection) as connect:
+                async with hold_alias_until_waiting(consume) as task:
+                    malformed.ack.assert_awaited_once_with()
+                    self.assertEqual(channel.default_exchange.published, [({}, 'fixture.invalid', 2)])
+                    connect.assert_not_called()
+                    message.ack.assert_not_awaited()
+                    es.bulk.assert_not_awaited()
+                    with self.database.database.connection() as connection:
+                        connection.execute("UPDATE products SET name='最新商品', version=7 WHERE id=9001")
+                await asyncio.wait_for(task, 2)
+
+        run(scenario())
+        message.ack.assert_awaited_once_with()
+        message.nack.assert_not_awaited()
+        es.bulk.assert_awaited_once()
+        document = es.bulk.await_args.kwargs['operations'][1]
+        self.assertEqual(document['name'], '最新商品')
+        self.assertEqual(document['version'], 7)
+
+    def test_invalid_payload_is_rejected_before_database_access(self):
+        bodies = [
+            b'\xff', b'{', b'[]', b'null', b'{}', b'{"product_ids":[1],"extra":NaN}',
+            b'[' * 5000 + b']' * 5000, b'{"product_ids":[' + b'9' * 5000 + b']}',
+            '{"product_ids":[1]}'.encode('utf-16'), b'{"product_ids":[5],"product_ids":[6]}',
+        ]
+        for ids in (None, [], '1', 1, {}, [1, None], [True], [False], [1.0], ['1'], [0], [-1], [2**63]):
+            bodies.append(json.dumps({'product_ids': ids}).encode())
+        with patch.object(self.database, 'connection') as connect:
+            for body in bodies:
+                with self.subTest(body=body[:45]), self.assertRaises(search_sync.InvalidSyncMessage):
+                    run(search_sync.consume_once(incoming_message(body), self.database, FakeES(), 'alias-test'))
+            connect.assert_not_called()
+
+    def test_legacy_large_batch_is_processed_in_full_with_duplicate_ids_coalesced(self):
+        ids = list(range(9001, 9001 + search_sync.RELAY_BATCH)) + [2**63 - 1]
+        message = incoming_message(json.dumps({'product_ids': ids + [9001], 'extra': True}).encode())
+        es = FakeES()
+        run(search_sync.consume_once(message, self.database, es, 'alias-test'))
+        self.assertGreater(len(es.operations), 1)
+        self.assertEqual([op['delete']['_id'] for batch in es.operations for op in batch], ids)
+
+    def test_isolation_is_confirmed_before_ack_and_next_message_reaches_index(self):
+        with self.database.database.connection() as connection:
+            insert_product(connection, 9001, '后续商品')
+        malformed = incoming_message(b'\xffprivate-fixture')
+        valid = incoming_message(b'{"product_ids":[9001]}')
+        channel = FakeChannel()
+        es = FakeES()
+
+        async def publish(message, routing_key, *, mandatory, timeout):
+            malformed.ack.assert_not_awaited()
+            self.assertEqual(routing_key, 'fixture.invalid')
+            self.assertEqual(message.body, malformed.body)
+            self.assertEqual(message.delivery_mode, FakeDeliveryMode.PERSISTENT)
+            self.assertTrue(mandatory)
+            self.assertEqual(timeout, 5)
+            return FakeBasic.Ack()
+
+        channel.default_exchange.publish = AsyncMock(side_effect=publish)
+        with self.assertLogs(search_sync.LOGGER, level='WARNING') as logs:
+            run(search_sync.consumer_loop(FakeQueue(malformed, valid), self.database, es, 'alias-test',
+                                          channel=channel, invalid_queue='fixture.invalid'))
+        self.assertNotIn('private-fixture', str(logs.output))
+        channel.default_exchange.publish.assert_awaited_once()
+        for message in (malformed, valid):
+            message.ack.assert_awaited_once_with()
+            message.nack.assert_not_awaited()
+        self.assertEqual(len(es.operations), 1)
+        self.assertEqual(es.operations[0][1]['name'], '后续商品')
+
+    def test_unconfirmed_isolation_requeues_original_and_records_failure(self):
+        for outcome in (FakeBasic.Nack(), None, True, TimeoutError(), RuntimeError('private-fixture')):
+            with self.subTest(outcome=outcome), patch('asyncio.sleep'):
+                channel = FakeChannel()
+                channel.default_exchange.publish = AsyncMock(side_effect=[outcome])
+                health = Mock()
+                message = incoming_message(b'{"product_ids":["private-fixture"]}')
+                with self.assertLogs(search_sync.LOGGER, level='WARNING') as logs:
+                    run(search_sync.consumer_loop(FakeQueue(message), self.database, FakeES(), 'alias-test',
+                                                  health, channel=channel, invalid_queue='fixture.invalid'))
+                self.assertNotIn('private-fixture', str(logs.output))
+                channel.default_exchange.publish.assert_awaited_once()
+                message.nack.assert_awaited_once_with(requeue=True)
+                message.ack.assert_not_awaited()
+                health.failure.assert_called_once_with('search_consumer')
+                health.success.assert_not_called()
+
+    def test_cancelled_isolation_leaves_original_unacknowledged(self):
+        channel = FakeChannel()
+        channel.default_exchange.publish = AsyncMock(side_effect=asyncio.CancelledError())
+        message = incoming_message(b'{}')
+        with self.assertRaises(asyncio.CancelledError):
+            run(search_sync.consumer_loop(FakeQueue(message), self.database, FakeES(), 'alias-test',
+                                          channel=channel, invalid_queue='fixture.invalid'))
+        message.ack.assert_not_awaited()
+        message.nack.assert_not_awaited()
+
+    def test_downstream_value_errors_retry_without_isolation(self):
+        channel = FakeChannel()
+        channel.default_exchange.publish = AsyncMock()
+        for operation in ('fetch_documents', 'bulk_apply'):
+            message = incoming_message(b'{"product_ids":[9001]}')
+            with self.subTest(operation=operation), patch('asyncio.sleep'), \
+                    patch.object(search_sync, operation, side_effect=ValueError('downstream')):
+                run(search_sync.consumer_loop(FakeQueue(message), self.database, FakeES(), 'alias-test',
+                                              channel=channel, invalid_queue='fixture.invalid'))
+                message.nack.assert_awaited_once_with(requeue=True)
+                message.ack.assert_not_awaited()
+        channel.default_exchange.publish.assert_not_awaited()
 
 
 class SearchEngineReadTests(unittest.TestCase):
@@ -442,6 +580,7 @@ class ReconcileTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / 'reconcile.db'
+        self.enterContext(patch.object(search_sync, 'REINDEX_LOCK_DIR', self.path.parent / 'locks'))
         self.database = LegacyDatabase(self.path)
         self.database.database.initialize()
 
@@ -449,37 +588,234 @@ class ReconcileTests(unittest.TestCase):
         def __init__(self, alias_exists, count, checksum):
             self.alias_exists, self.count_value, self.checksum = alias_exists, count, checksum
             self.indices = self
+            self.products = []
+            self.pages = []
+            self.close = AsyncMock()
 
         async def exists_alias(self, name):
             return self.alias_exists
 
-        async def count(self, index, query):
-            return {'count': self.count_value}
-
         async def search(self, **kwargs):
-            return {'aggregations': {'checksum': {'value': float(self.checksum)}}}
+            status = {'timed_out': False, '_shards': {'failed': 0}}
+            if 'aggs' in kwargs:
+                return status | {'hits': {'total': {'value': self.count_value, 'relation': 'eq'}},
+                                 'aggregations': {'checksum': {'value': float(self.checksum)}}}
+            bounds = kwargs['query']['range']['id']
+            self.pages.append((bounds['gt'], kwargs['size']))
+            hits = [{'_id': str(key), 'fields': {'id': [key], 'version': [version]}}
+                    for key, version in self.products if bounds['gt'] < key <= bounds['lte']]
+            return status | {'hits': {'hits': hits[:kwargs['size']]}}
+
+    def matching_index(self):
+        with self.database.database.connection() as connection:
+            products = [tuple(row) for row in connection.execute('SELECT id,version FROM products ORDER BY id')]
+        es = self.FakeES(True, len(products), sum(version for _, version in products))
+        es.products = products
+        return es
 
     def test_matching_count_and_checksum_skip_reindex(self):
-        with self.database.database.connection() as connection:
-            total, checksum = connection.execute('SELECT COUNT(*),COALESCE(SUM(version),0) FROM products').fetchone()
-        es = self.FakeES(True, total, checksum)
-        with patch.object(search_sync, 'full_reindex') as reindex:
+        es = self.matching_index()
+        with patch.object(search_sync, '_reindex_locked') as reindex:
             self.assertFalse(run(search_sync.reconcile_once(self.database, es, 'alias-test')))
             reindex.assert_not_called()
+
+    def test_same_version_replacement_in_later_batch_rebuilds(self):
+        es = self.matching_index()
+        last_id, version = es.products[-1]
+        es.products[-1] = (last_id + 1, version)
+        with patch.object(search_sync, 'BULK_BATCH', 5), patch.object(search_sync, '_reindex_locked') as reindex:
+            self.assertTrue(run(search_sync.reconcile_once(self.database, es, 'alias-test')))
+            reindex.assert_awaited_once_with(self.database, es, 'alias-test')
+        self.assertEqual(es.pages, [(0, 5), (5, 5), (10, 5), (15, 5)])
+
+    def test_one_pass_stops_at_original_highest_id_even_if_new_rows_arrive(self):
+        es = self.matching_index()
+        scan = search_sync._Reconciler(self.database, es, 'alias-test')
+        batch = len(es.products) // 2
+        with patch.object(search_sync, 'BULK_BATCH', batch), patch.object(search_sync, '_reindex_locked') as reindex:
+            self.assertFalse(run(scan.step()))
+            self.assertTrue(scan.in_progress)
+            with self.database.database.connection() as connection:
+                insert_product(connection, 9001, '新到商品')
+            es.products.append((9001, 1))
+            es.count_value += 1
+            es.checksum += 1
+            self.assertFalse(run(scan.step()))
+            self.assertFalse(scan.in_progress)
+            reindex.assert_not_called()
+            # The next pass must include the new ID despite matching aggregate totals.
+            es.products[-1] = (9002, 1)
+            self.assertFalse(run(scan.step()))
+            self.assertFalse(run(scan.step(check_totals=False)))
+            self.assertTrue(run(scan.step(check_totals=False)))
+            reindex.assert_awaited_once()
+
+    def run_worker(self, es, *, ticks, on_tick=None):
+        """Run the real scheduler on a virtual clock with one relay per half second."""
+        alias = search_sync.index_alias(self.path)
+        sleep = asyncio.sleep
+        history = []
+        broker = AsyncMock()
+        pika = types.SimpleNamespace(connect_robust=AsyncMock(return_value=broker))
+        clock = types.SimpleNamespace(monotonic=lambda: len(history) * 0.5)
+
+        async def tick(delay):
+            with search_sync.reindex_lock(alias):
+                history.append((delay, len(es.pages), reindex.await_count))
+                if on_tick:
+                    on_tick(len(history))
+            await sleep(0)
+
+        with (
+            patch.dict(os.environ, SYNC_ENV),
+            patch.dict(sys.modules, {'aio_pika': pika}),
+            patch('elasticsearch.AsyncElasticsearch', return_value=es),
+            patch('asyncio.sleep', tick),
+            patch.object(search_sync, 'settings', return_value=(0.5, 300)),
+            patch.object(search_sync, 'time', clock),
+            patch.object(search_sync, 'consumer_loop'),
+            patch.object(search_sync, '_reindex_locked') as reindex,
+            patch.object(search_sync, 'relay_once', wraps=search_sync.relay_once) as relay,
+        ):
+            run(search_sync.run_search_sync(self.database, should_stop=lambda: len(history) >= ticks))
+            self.assertEqual(relay.await_count, ticks)
+            self.assertEqual([delay for delay, _, _ in history], [0.5] * ticks)
+            es.close.assert_awaited_once()
+            broker.close.assert_awaited_once()
+        return [(pages, rebuilds) for _, pages, rebuilds in history]
+
+    def test_worker_gives_startup_drift_time_to_resolve_while_relay_runs(self):
+        es = self.matching_index()
+        es.count_value -= 1
+
+        def catch_up(tick):
+            if tick == 2:
+                es.count_value += 1
+
+        history = self.run_worker(es, ticks=4, on_tick=catch_up)
+        self.assertEqual(history, [(0, 0), (0, 0), (1, 0), (1, 0)])
+
+    def test_worker_requires_the_same_product_to_differ_twice(self):
+        with self.database.database.connection() as connection:
+            connection.execute('UPDATE products SET version=2 WHERE id=2')
+        es = self.matching_index()
+        clean = es.products.copy()
+        es.products[:2] = [(1, 2), (2, 1)]
+
+        def refresh(tick):
+            if tick == 2:
+                es.products[0] = clean[0]
+                es.products[2] = (3, 2)
+            if tick == 4:
+                es.products[:] = clean
+
+        history = self.run_worker(es, ticks=6, on_tick=refresh)
+        self.assertGreaterEqual(len(es.pages), 3)
+        self.assertEqual(history[-1][1], 0)
+
+    def test_worker_confirms_persistent_gap_despite_unrelated_updates(self):
+        es = self.matching_index()
+        es.products.pop()
+        es.count_value -= 1
+        es.checksum -= 1
+
+        def update_other_product(tick):
+            with self.database.database.connection() as connection:
+                connection.execute('UPDATE products SET version=version+1 WHERE id=1')
+            es.products[0] = (1, tick + 1)
+            es.checksum += 1
+
+        history = self.run_worker(es, ticks=4, on_tick=update_other_product)
+        self.assertEqual(history, [(0, 0), (0, 0), (0, 1), (0, 1)])
+
+    def test_worker_walks_later_pages_and_confirms_drift_before_rebuild(self):
+        es = self.matching_index()
+        es.products[-1] = (9001, 1)
+        with patch.object(search_sync, 'BULK_BATCH', 5):
+            history = self.run_worker(es, ticks=8)
+        self.assertEqual(es.pages, [(0, 5), (5, 5), (10, 5), (15, 5), (15, 5)])
+        self.assertEqual(history[:6], [(1, 0), (2, 0), (3, 0), (4, 0), (4, 0), (5, 1)])
+        self.assertEqual(history[-1], (5, 1))
+
+    def test_partial_pages_are_retried_without_advancing_or_rebuilding(self):
+        es = self.matching_index()
+        scan = search_sync._Reconciler(self.database, es, 'alias-test')
+        search_page = es.search
+
+        async def incomplete(**kwargs):
+            return await search_page(**kwargs) | fault
+
+        with patch.object(search_sync, 'BULK_BATCH', 5), patch.object(search_sync, '_reindex_locked') as reindex:
+            self.assertFalse(run(scan.step()))
+            for fault in ({'timed_out': True}, {'_shards': {'failed': 1}}, {'terminated_early': True}):
+                with self.subTest(fault=fault), patch.object(es, 'search', incomplete), self.assertRaises(RuntimeError):
+                    run(scan.step(check_totals=False))
+                with search_sync.reindex_lock('alias-test'):
+                    self.assertTrue(scan.in_progress)
+            self.assertFalse(run(scan.step(check_totals=False)))
+            self.assertEqual(es.pages, [(0, 5)] + [(5, 5)] * 4)
+            reindex.assert_not_called()
+
+    def test_inexact_total_does_not_trigger_rebuild(self):
+        es = self.matching_index()
+        response = run(es.search(aggs={}))
+        response['hits']['total'] = {'value': 1, 'relation': 'gte'}
+        with patch.object(es, 'search', return_value=response), patch.object(search_sync, '_reindex_locked') as reindex:
+            with self.assertRaises(RuntimeError):
+                run(search_sync.reconcile_once(self.database, es, 'alias-test'))
+            reindex.assert_not_called()
+
+    def test_rounded_sum_does_not_hide_exact_version_drift(self):
+        with self.database.database.connection() as connection:
+            connection.execute('UPDATE products SET version=? WHERE id=1', (2**53,))
+        es = self.matching_index()
+        self.assertNotEqual(float(es.checksum), es.checksum)
+        with patch.object(search_sync, '_reindex_locked') as reindex:
+            self.assertFalse(run(search_sync.reconcile_once(self.database, es, 'alias-test')))
+            es.products[0] = (1, 2**53 + 1)
+            self.assertTrue(run(search_sync.reconcile_once(self.database, es, 'alias-test')))
+            reindex.assert_awaited_once()
+
+    def test_balanced_version_drift_rebuilds(self):
+        with self.database.database.connection() as connection:
+            connection.execute('UPDATE products SET version=version+1 WHERE id=1')
+        es = self.matching_index()
+        (first, high), (second, low) = es.products[:2]
+        self.assertNotEqual(high, low)
+        es.products[:2] = [(first, low), (second, high)]
+        with patch.object(search_sync, '_reindex_locked') as reindex:
+            self.assertTrue(run(search_sync.reconcile_once(self.database, es, 'alias-test')))
+            reindex.assert_awaited_once()
 
     def test_checksum_drift_triggers_reindex(self):
         with self.database.database.connection() as connection:
             total, checksum = connection.execute('SELECT COUNT(*),COALESCE(SUM(version),0) FROM products').fetchone()
         es = self.FakeES(True, total, checksum + 1)
-        with patch.object(search_sync, 'full_reindex') as reindex:
+        with patch.object(search_sync, '_reindex_locked') as reindex:
             self.assertTrue(run(search_sync.reconcile_once(self.database, es, 'alias-test')))
-            reindex.assert_called_once()
+            reindex.assert_awaited_once_with(self.database, es, 'alias-test')
 
     def test_missing_alias_triggers_reindex(self):
         es = self.FakeES(False, 0, 0)
-        with patch.object(search_sync, 'full_reindex') as reindex:
+        with patch.object(search_sync, '_reindex_locked') as reindex:
             self.assertTrue(run(search_sync.reconcile_once(self.database, es, 'alias-test')))
-            reindex.assert_called_once()
+            reindex.assert_awaited_once_with(self.database, es, 'alias-test')
+
+    def test_reconcile_rechecks_after_competing_rebuild_instead_of_swapping_twice(self):
+        es = self.matching_index()
+        es.alias_exists = False
+
+        async def scenario():
+            reconcile = search_sync.reconcile_once(self.database, es, 'alias-test')
+            with patch.object(es, 'exists_alias', wraps=es.exists_alias) as exists:
+                async with hold_alias_until_waiting(reconcile) as task:
+                    self.assertFalse(task.done())
+                    exists.assert_not_called()
+                    es.alias_exists = True
+                self.assertFalse(await asyncio.wait_for(task, 2))
+                exists.assert_awaited_once()
+
+        run(scenario())
 
 
 if __name__ == '__main__':

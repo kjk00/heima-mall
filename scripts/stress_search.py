@@ -2,7 +2,7 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 import json
 import math
@@ -14,6 +14,7 @@ import statistics
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -21,7 +22,9 @@ os.environ['REDIS_URL'] = ''
 
 from app.database import transaction
 from app.server import MallApplication
+from tests import SEARCH_SERVICE_ENVIRONMENT
 from tests.client import Client
+from tests.search_resources import drop_sync_resources
 
 CATEGORIES = ['数码科技', '服饰箱包', '运动户外', '家居生活', '美妆个护', '食品饮料']
 UNIQUE_NAME = '星陨限定礼盒 X9'
@@ -124,31 +127,6 @@ async def wait_for_index(path, expected, timeout=180):
         await es.close()
 
 
-async def drop_sync_resources(path):
-    from elasticsearch import AsyncElasticsearch
-    from app.search import index_alias, sync_queue
-    es = AsyncElasticsearch(os.environ['ELASTICSEARCH_URL'], request_timeout=30)
-    try:
-        alias = index_alias(path)
-        if await es.indices.exists_alias(name=alias):
-            indices = list((await es.indices.get_alias(name=alias)).keys())
-            if indices:
-                await es.indices.delete(index=','.join(indices))
-    finally:
-        await es.close()
-    import aio_pika
-    connection = await aio_pika.connect_robust(os.environ['RABBITMQ_URL'])
-    try:
-        channel = await connection.channel()
-        try:
-            queue = await channel.declare_queue(sync_queue(path), durable=True, passive=True)
-        except aio_pika.exceptions.ChannelNotFoundEntity:
-            return
-        await queue.delete(if_empty=False, if_unused=False)
-    finally:
-        await connection.close()
-
-
 def summarize(rows, concurrency, requests, elapsed):
     failures = [row for row in rows if not row[1]]
     return {'concurrency': concurrency, 'requests': requests, 'failures': len(failures),
@@ -213,15 +191,18 @@ def run_stdlib(args, report):
     from app.search import sync_enabled
     with tempfile.TemporaryDirectory(prefix='heima-search-stress-') as directory:
         path = Path(directory) / 'stress.db'
-        app = MallApplication(path)
-        report['catalog']['categories'] = seed(app.state.database.connection, args.products, args.group)
-        print(f'目录就绪：{args.products} 件商品，同类关键词 {args.group} 件', flush=True)
-        if sync_enabled():
-            from app.async_contract import SyncDatabaseAdapter
-            report['search_index'] = asyncio.run(build_index(SyncDatabaseAdapter(app.state.database)))
-            print(f"ES 索引就绪：{report['search_index']['index']}（重建耗时 {report['search_index']['reindex_seconds']}s）", flush=True)
-        warmup = 5 if args.products <= 100000 else 2
-        try:
+        with ExitStack() as resources:
+            if sync_enabled():
+                resources.callback(lambda: asyncio.run(drop_sync_resources(path)))
+            app = MallApplication(path)
+            resources.callback(app.close)
+            report['catalog']['categories'] = seed(app.state.database.connection, args.products, args.group)
+            print(f'目录就绪：{args.products} 件商品，同类关键词 {args.group} 件', flush=True)
+            if sync_enabled():
+                from app.async_contract import SyncDatabaseAdapter
+                report['search_index'] = asyncio.run(build_index(SyncDatabaseAdapter(app.state.database)))
+                print(f"ES 索引就绪：{report['search_index']['index']}（重建耗时 {report['search_index']['reindex_seconds']}s）", flush=True)
+            warmup = 5 if args.products <= 100000 else 2
             for scenario in scenarios_for(args):
                 levels = []
                 for concurrency in args.concurrency:
@@ -229,9 +210,6 @@ def run_stdlib(args, report):
                     levels.append(level)
                     print(f"{scenario['name']} 并发 {concurrency}：{level['rps']} req/s，P95 {level['latency']['p95_ms']} ms，失败 {level['failures']}", flush=True)
                 report['scenarios'].append({key: scenario[key] for key in ('name', 'path', 'description')} | {'levels': levels})
-        finally:
-            if sync_enabled():
-                asyncio.run(drop_sync_resources(path))
 
 
 async def run_fastapi(args, report):
@@ -246,7 +224,10 @@ async def run_fastapi(args, report):
     with tempfile.TemporaryDirectory(prefix='heima-search-stress-') as directory:
         path = Path(directory) / 'stress.db'
         application = create_app(path)
-        async with application.router.lifespan_context(application):
+        async with AsyncExitStack() as resources:
+            if sync_enabled():
+                resources.push_async_callback(drop_sync_resources, path)
+            await resources.enter_async_context(application.router.lifespan_context(application))
             report['catalog']['categories'] = seed(lambda: sqlite_connection(path), args.products, args.group)
             print(f'目录就绪：{args.products} 件商品，同类关键词 {args.group} 件', flush=True)
             if sync_enabled():
@@ -266,8 +247,6 @@ async def run_fastapi(args, report):
                         levels.append(level)
                         print(f"{scenario['name']} 并发 {concurrency}：{level['rps']} req/s，P95 {level['latency']['p95_ms']} ms，失败 {level['failures']}", flush=True)
                     report['scenarios'].append({key: scenario[key] for key in ('name', 'path', 'description')} | {'levels': levels})
-        if sync_enabled():
-            await drop_sync_resources(path)
 
 
 def write_report(report, args):
@@ -327,6 +306,9 @@ def main():
     if args.group < args.deep_page * 12 or args.products < args.group + 1 or min(args.concurrency) < 1:
         parser.error('同类商品需不少于深翻页偏移量，商品总数需大于同类商品数，并发需为正数')
     from app.search import sync_enabled
+    # Importing tests.client disables services. Honor only an explicit ES/MQ pair.
+    if all(SEARCH_SERVICE_ENVIRONMENT.get(key, '').strip() for key in ('ELASTICSEARCH_URL', 'RABBITMQ_URL')):
+        os.environ.update(SEARCH_SERVICE_ENVIRONMENT)
     report = {'timestamp_utc': datetime.now(timezone.utc).isoformat(),
               'mode': 'in-process WSGI + SQLite' if args.backend == 'stdlib' else 'in-process ASGI (FastAPI) + SQLite',
               'search_engine': 'elasticsearch' if sync_enabled() else 'database (LIKE)',
@@ -334,10 +316,14 @@ def main():
               'environment': {'python': platform.python_version(), 'os': platform.platform(), 'cpu_count': os.cpu_count()},
               'catalog': {'products': args.products, 'keyword_group': args.group, 'keyword': KEYWORD},
               'scenarios': []}
-    if args.backend == 'fastapi':
-        asyncio.run(run_fastapi(args, report))
-    else:
-        run_stdlib(args, report)
+    # This run owns a disposable database and alias. Retire their lock directory
+    # only after the worker and the search clients have stopped.
+    with tempfile.TemporaryDirectory(prefix='heima-search-locks-') as locks, \
+            patch('app.search_sync.REINDEX_LOCK_DIR', Path(locks)):
+        if args.backend == 'fastapi':
+            asyncio.run(run_fastapi(args, report))
+        else:
+            run_stdlib(args, report)
     markdown = write_report(report, args)
     print(f'报告：{markdown}', flush=True)
     return 0 if all(level['failures'] == 0 for scenario in report['scenarios'] for level in scenario['levels']) else 1

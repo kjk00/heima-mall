@@ -4,6 +4,11 @@
 
 2026-12-01 审查的 18 项修复、回归结果与升级配置见 [修复记录](docs/PROJECT_REVIEW_FIXES_2026-12-01.md)。
 
+参考 Saleor 的结算批处理、商品锁范围和审计快照优化，见 [设计对照与验证结果](docs/saleor-inspired-optimizations.md)。
+各节点的目标、状态与 N1–N10 验收记录见 [优化计划](docs/optimization-roadmap.md)。
+本地发布前回归可运行 `.venv/bin/python scripts/release_check.py`；含真实 Chrome（图片裁剪、后台日志/审计）时加 `--browser`。发布检查会屏蔽外部服务测试开关，真实服务测试通过专项命令单独运行。
+在恢复库上验证商城登录、搜索、商品图片、下单和退款，运行 `.venv/bin/python scripts/isolated_recovery_drill.py --with-app`。此模式使用一次性 MySQL、MinIO、Elasticsearch 和 RabbitMQ 容器。镜像要求和其他演练模式见 [隔离演练说明](docs/resilience.md#本机可重复的真实隔离演练)。
+
 ## 立即运行
 
 需要 **Python 3.12 或更高版本、MySQL 8.0.16 或更高版本**。先启动本地 MySQL，并在项目根目录配置连接：
@@ -397,7 +402,7 @@ REDIS_TEST_URL=redis://127.0.0.1:6379/0 python3 -m unittest tests.test_services.
 SEARCH_INTEGRATION_TESTS=1 .venv/bin/python -m unittest tests.test_search_integration -v
 ```
 
-ES 搜索集成测试需要本机 Elasticsearch 与 RabbitMQ 在线，使用独立临时 SQLite 与按路径哈希隔离的索引/队列，结束后清理自己的别名与队列，不触碰商城数据；覆盖增量增改删同步到 ES、对账修复漂移、别名切换重建，以及两个后端经真实 HTTP 入口搜索命中 ES 文档。搜索路由与 outbox 同步链路的单元测试（`tests/test_search.py`）全部使用可控 stub，无需真实 ES/RabbitMQ，包含在上面的 `unittest discover` 中。
+ES 搜索集成测试需要本机 Elasticsearch 与 RabbitMQ 在线，使用独立临时 SQLite 与按路径哈希隔离的索引/队列，结束后清理自己的别名与队列，不触碰商城数据；覆盖异常消息隔离和后续同步、增量增改删同步到 ES、对账修复漂移、别名切换重建，以及两个后端经真实 HTTP 入口搜索命中 ES 文档。搜索路由与 outbox 同步链路的单元测试（`tests/test_search.py`）全部使用可控 stub，无需真实 ES/RabbitMQ，包含在上面的 `unittest discover` 中。
 
 仅显式设置 `SEARCH_INTEGRATION_TESTS=1` 时加载搜索集成配置：已导出的 `ELASTICSEARCH_URL` / `RABBITMQ_URL` 优先，其次读取项目 `.env`，未配置时使用本机默认地址；显式空值会报配置错误。配置只在该集成测试中启用，普通回归仍隔离外部服务。
 
@@ -443,15 +448,21 @@ FastAPI使用 `redis.asyncio`，连接池最多64条，不启用自动重试。�
 
 数据量到达百万级、追求搜索性能时，可引入 Elasticsearch 承担商品检索，MySQL/SQLite 仍是唯一权威数据源。同时设置 `ELASTICSEARCH_URL` 与 `RABBITMQ_URL` 即启用；任一留空则完全回到数据库 `LIKE` 搜索，不产生任何额外开销。依赖见 `requirements.txt` 的 `elasticsearch`、`aiohttp`、`aio-pika`。
 
-**同步链路（事务 outbox → RabbitMQ → 消费者）**：商品的新增、修改、删除由数据库触发器在**同一事务**内写入 `product_sync_outbox` 表；中继任务批量取出商品编号，经发布确认（publisher confirms）投递到持久化 RabbitMQ 队列，**确认成功后才删除** outbox 行；消费者重新读取这些商品的**当前**数据库状态，存在则 upsert、已删除则从 ES 移除，批量写入成功后才 ack，失败则 nack 重新入队。因为消费端总是回读最新行，整条链路幂等、与顺序无关，重复投递和崩溃重启都会收敛到数据库状态。FastAPI 在生命周期内运行该同步任务；旧 WSGI 后端由 `run.py` 启动一个专用守护线程运行同一任务。
+**同步链路（事务 outbox → RabbitMQ → 消费者）**：商品变更与 `product_sync_outbox` 事件在同一事务内写入。中继批量发布商品编号，收到 RabbitMQ 确认后删除本批事件。消费者按 SQL 当前状态更新或删除 ES 文档，整批成功后才确认消息。数据库或 ES 故障时重新入队。FastAPI 在应用生命周期内运行同步任务，旧 WSGI 后端由 `run.py` 启动专用线程。
+
+**异常消息隔离**：格式错误的消息原文写入同一数据库对应的持久队列 `heima.product.sync.<hash>.invalid`。只有隔离发布获确认后才确认原消息。隔离队列由运维核对和清理，处理流程见 [故障兜底与恢复](docs/resilience.md#搜索同步与索引重建)。
 
 **搜索路由**：`GET /api/products` 先向 ES 发起 wildcard 查询（等价于 `LIKE '%关键词%'`，大小写不敏感，转义 `\ * ?`），只取回命中商品的 `id` 与总数，再按 ES 顺序回表读取最新行并装配店铺信息；营业状态过滤、店铺名匹配都在查询时实时读数据库，店铺改名或停业立即生效，无需重建索引。ES 返回的总数用于分页。深翻页（`from+size` 超过 10000）或 ES 故障时自动降级为数据库查询：故障会触发 5 秒熔断并限频告警，期间搜索走 SQL，恢复后自动回到 ES。
 
-**对账与重建**：同步任务周期性（默认 300 秒）比对数据库与 ES 的商品数量和版本校验和，发现漂移或别名缺失即全量重建。重建在带随机后缀的新索引中批量写入，刷新后通过**原子别名切换**对外生效，再删除旧索引；失败会清理半成品索引。每个数据库按路径哈希独立命名别名（`heima_products-<hash>`）与队列（`heima.product.sync.<hash>`），多套数据互不干扰。手动全量重建：
+**对账与重建**：同步任务启动时和每隔 300 秒（默认）比对数据库与 ES 的商品数量和版本总和。即使总数与总和相同，也会按编号分批核对商品和版本，每个中继周期最多检查 1,000 件。后台发现差异后至少等 1 秒再复核，相同差异持续存在时全量重建。别名缺失时立即重建。
+
+重建在带随机后缀的新索引中批量写入，刷新后通过**原子别名切换**对外生效，确认切换后再清理旧索引。构建期间失败会清理未发布的索引，切换结果不确定时保留新旧索引供核对。每个数据库按路径哈希独立命名别名（`heima_products-<hash>`）与队列（`heima.product.sync.<hash>`），多套数据互不干扰。手动全量重建：
 
 ```bash
 python scripts/reindex_search.py
 ```
+
+在同一项目目录下，手动重建、后台对账和增量消费按别名互斥。命令提示“稍后重试”时，等当前操作完成后重试。运行账号需能写入 `.local/search-reindex-locks/`。跨主机或使用独立项目副本时，需另行协调写入和重建。见 [重建操作说明](docs/resilience.md#搜索同步与索引重建)。
 
 **本机安装（macOS arm64）**：
 

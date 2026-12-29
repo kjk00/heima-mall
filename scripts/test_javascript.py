@@ -23,6 +23,7 @@ NODE_TESTS = (
 )
 REAL_BROWSER_TESTS = {
     'test_photo_crop_browser.js': 'tests/test_photo_crop_browser.py::PhotoCropRealBrowserTests',
+    'test_admin_logs_browser.js': 'tests/test_admin_logs_browser.py::AdminLogsRealBrowserTests',
 }
 
 
@@ -53,7 +54,7 @@ def run(command, *, environment=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--browser', action='store_true',
-                        help='Also run the real Chromium/CDP test through its isolated Python fixture')
+                        help='Also run the real Chromium/CDP tests through isolated Python fixtures')
     parser.add_argument('--list', action='store_true', help='List all tests and their execution requirements')
     arguments = parser.parse_args(argv)
     validate_registry()
@@ -72,7 +73,7 @@ def main(argv=None):
         if not chrome:
             raise RuntimeError('Real browser tests require Chrome/Chromium; set CHROME_BIN to its executable')
         run([node, '-e', 'if(typeof WebSocket!=="function"){throw new Error("Node.js 22+ with built-in WebSocket is required")}'])
-        environment = dict(os.environ, PHOTO_BROWSER_TESTS='1', CHROME_BIN=chrome)
+        environment = dict(os.environ, PHOTO_BROWSER_TESTS='1', ADMIN_BROWSER_TESTS='1', CHROME_BIN=chrome)
     for name in NODE_TESTS:
         run([node, str(ROOT / 'tests' / name)])
     if arguments.browser:
@@ -80,8 +81,9 @@ def main(argv=None):
             run([sys.executable, '-m', 'pytest', '-q', driver], environment=environment)
     else:
         print('Real Chromium test not selected; add --browser to run the complete JavaScript suite.', flush=True)
+    count = len(REAL_BROWSER_TESTS)
     print(f'JavaScript suite passed: {len(NODE_TESTS)} Node/VM files'
-          + (f', {len(REAL_BROWSER_TESTS)} real Chromium file.' if arguments.browser else '.'), flush=True)
+          + (f", {count} real Chromium {'file' if count == 1 else 'files'}." if arguments.browser else '.'), flush=True)
     return 0
 
 

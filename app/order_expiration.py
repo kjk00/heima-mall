@@ -6,11 +6,16 @@ import logging
 import threading
 
 from app.async_contract import SyncConnectionAdapter, transaction
+from app.errors import MallError
 
 PAYMENT_TIMEOUT = timedelta(minutes=15)
 SWEEP_INTERVAL_SECONDS = 5
 EXPIRED_MESSAGE = '订单已超过15分钟支付期限，已自动取消，请重新下单'
 logger = logging.getLogger(__name__)
+
+
+class _ExpirationConflict(MallError):
+    """A locked overdue reservation could not be cancelled."""
 
 
 def utc_now():
@@ -32,20 +37,22 @@ def payment_metadata(order, tracking_events):
     return result
 
 
-async def expire_locked_order(connection, order, now=None):
-    """Caller owns the buyer/order locks and commits before rejecting payment."""
+async def expire_locked_order(connection, order, now=None, *, locked_items=None):
+    """Caller locks buyer/order first and may pass items already locked in product ID order."""
     now = now or utc_now()
     if order['status'] != 'pending' or payment_deadline(order['created_at']) > now:
         return False
-    items = (await connection.execute(
-        'SELECT product_id,quantity FROM order_items WHERE order_id=? ORDER BY product_id',
-        (order['id'],))).fetchall()
-    await connection.lock_products(item['product_id'] for item in items)
+    if locked_items is None:
+        locked_items = (await connection.execute(
+            'SELECT product_id,quantity FROM order_items WHERE order_id=? ORDER BY product_id',
+            (order['id'],))).fetchall()
+        await connection.lock_products(item['product_id'] for item in locked_items)
     changed = await connection.execute(
         "UPDATE orders SET status='cancelled' WHERE id=? AND status='pending'", (order['id'],))
-    if not changed.rowcount:
-        return False
-    for item in items:
+    if changed.rowcount != 1:
+        # False means payment is still allowed for a pending order.
+        raise _ExpirationConflict(409, '订单已超时，取消失败，请刷新后重试')
+    for item in locked_items:
         await connection.execute('UPDATE products SET stock=stock+?,version=version+1 WHERE id=?',
                                  (item['quantity'], item['product_id']))
     await connection.execute('UPDATE user_coupons SET used_order_id=NULL WHERE used_order_id=?',
@@ -79,7 +86,11 @@ async def expire_due_orders(connection, user_id=None, store_id=None, limit=100):
         + ' ORDER BY created_at,id LIMIT ?', (*args, limit))).fetchall()
     expired = 0
     for row in rows:
-        expired += await expire_order(connection, row['id'], row['user_id'], now)
+        try:
+            expired += await expire_order(connection, row['id'], row['user_id'], now)
+        except _ExpirationConflict:
+            # This order's transaction has rolled back. Leave it for the next sweep.
+            logger.warning('超时订单取消冲突，将在下一轮重试')
     return expired
 
 

@@ -270,6 +270,24 @@ test('admin navigation preserves scope in the URL and on the resulting business 
     assert.equal(e.requests[0].options.headers['X-Admin-Scope'],scope);assert.equal(e.state.user.is_super_admin,scope==='super'?1:0);
   }
 });
+
+test('logs and audit pagination recover when a filter shrinks the current page',async()=>{
+  for (const section of ['logs','audit']) {
+    const e=adminPanel({search:'?scope=super',hash:'#'+section});
+    e.state.user=manager('super');
+    e.state.section=section;
+    e.state.filters[section].page=4;
+    let calls=0;
+    e.respond=async(path)=>{
+      calls++;
+      if (calls===1) return response({items:[],total:1,page:4,page_size:10});
+      return response({items:[],total:1,page:1,page_size:10});
+    };
+    await e.run('loadCurrent()');
+    assert.equal(e.state.filters[section].page,1,section);
+    assert.equal(calls,2,section);
+  }
+});
 test('brand and synchronously mounted personal settings links retain the current administrator scope',()=>{
   for(const scope of ['store','super']){
     const e=adminPanel({search:'?scope='+scope,personal:true});

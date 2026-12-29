@@ -16,6 +16,7 @@ import threading
 import time
 
 from app.cache import RedisBackend
+from app.json_utils import unique_object
 
 LOGGER = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 0.1
@@ -27,15 +28,6 @@ _FIELDS = frozenset({'user_id', 'client', 'expires_at'})
 _ENVELOPE_FIELDS = _FIELDS | {'v', 'kind'}
 _MAX_USER_ID = (1 << 63) - 1
 _MAX_TIMESTAMP = 253402300799  # Last representable UTC second in year 9999.
-
-
-def _unique_object(pairs):
-    result = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError('Duplicate field')
-        result[name] = value
-    return result
 
 
 class SessionStore:
@@ -115,7 +107,7 @@ class SessionStore:
                 raw = raw.decode('utf-8', errors='strict')
             if len(raw.encode('utf-8')) > MAX_JSON_BYTES:
                 return None
-            value = json.loads(raw, object_pairs_hook=_unique_object)
+            value = json.loads(raw, object_pairs_hook=unique_object)
         except (ValueError, TypeError, UnicodeError, RecursionError):
             return None
         if (type(value) is not dict or value.keys() != _ENVELOPE_FIELDS

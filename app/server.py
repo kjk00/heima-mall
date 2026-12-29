@@ -8,6 +8,9 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
+import weakref
+from contextlib import ExitStack
 import asyncio
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
@@ -32,8 +35,10 @@ from app.request_client import request_scheme
 from app.schemas import number, text
 from app.search import SearchEngine
 from app.security import hash_password
-from app.logging_buffer import install_log_buffer
+from app.logging_buffer import (install_log_buffer, remove_log_buffer, normalize_trace_id,
+                                current_trace_id, restore_trace_id, set_trace_id)
 
+LOGGER = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 SECURITY_HEADERS = [('X-Content-Type-Options', 'nosniff'), ('X-Frame-Options', 'DENY'),
     ('Referrer-Policy', 'strict-origin-when-cross-origin'),
@@ -70,20 +75,95 @@ class MallApplication:
             database=Database(database_path),
             login_attempts=[], captcha_attempts=[], login_lock=threading.Lock(), dummy_password=hash_password(secrets.token_urlsafe(24))
         )
-        self.state.log_runtime = install_log_buffer(self)
-        self.state.log_buffer = self.state.log_runtime.buffer
-        self.state.database.initialize()
-        self.state.catalog_cache = CatalogCache.from_environment(self.state.database.path)
-        self.state.session_store = SessionStore.from_environment(self.state.database.path)
-        self.state.search_engine = SearchEngine.from_environment(self.state.database.path)
-        self.state.media_root = self.state.database.path.parent / 'uploads'
-        self.state.storage = ObjectStorage.from_environment(self.state.media_root)
-        self.state.photo_search = photo_search.PhotoSearch.from_environment()
-        self.state.auth_mvp = auth_mvp.AuthService()
-        self.state.commerce = Commerce()
-        self.routes = [(route, re.compile('^' + re.sub(r'\{(\w+)\}', r'(?P<\1>[^/]+)', route.path) + '$')) for route in ROUTES]
+        self._close_lock = threading.Lock()
+        with ExitStack() as resources:
+            self.state.database.initialize()
+            self.state.catalog_cache = CatalogCache.from_environment(self.state.database.path)
+            resources.callback(self.state.catalog_cache.close)
+            self.state.session_store = SessionStore.from_environment(self.state.database.path)
+            resources.callback(self._close_async, self.state.session_store.close)
+            self.state.search_engine = SearchEngine.from_environment(self.state.database.path)
+            if self.state.search_engine is not None:
+                resources.callback(self._close_async, self.state.search_engine.close)
+            self.state.media_root = self.state.database.path.parent / 'uploads'
+            self.state.storage = ObjectStorage.from_environment(self.state.media_root)
+            self.state.photo_search = photo_search.PhotoSearch.from_environment()
+            resources.callback(self.state.photo_search.close)
+            self.state.auth_mvp = auth_mvp.AuthService()
+            self.state.commerce = Commerce()
+            self.routes = [(route, re.compile('^' + re.sub(r'\{(\w+)\}', r'(?P<\1>[^/]+)', route.path) + '$')) for route in ROUTES]
+
+            runtime = install_log_buffer(self)
+            self.state.log_runtime = runtime
+            resources.callback(remove_log_buffer, runtime)
+            self._finalizer = weakref.finalize(self, resources.pop_all().close)
+
+    @staticmethod
+    def _close_async(close):
+        """Run an async resource closer from the synchronous WSGI teardown.
+
+        Normally WSGI teardown runs outside an event loop and ``asyncio.run``
+        is the cheapest path.  Objects can also be collected by a test or an
+        embedding application while another loop is active; calling
+        ``asyncio.run`` there raises before the coroutine is awaited, leaking
+        the resource.  Use a short lived helper thread for that rare fallback
+        so the close operation still gets a real event loop.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(close())
+            return
+
+        failure = []
+
+        def run_close():
+            try:
+                asyncio.run(close())
+            except BaseException as error:  # finalizer must not escape
+                failure.append(error)
+
+        worker = threading.Thread(target=run_close, name='heima-wsgi-resource-close', daemon=True)
+        worker.start()
+        worker.join(timeout=10)
+        if worker.is_alive():
+            LOGGER.warning('wsgi_resource_close_timeout')
+        elif failure:
+            LOGGER.warning('wsgi_resource_close_failed error_type=%s', type(failure[0]).__name__)
+
+    def close(self):
+        """Close after request threads and background workers have stopped."""
+        with self._close_lock:
+            self._finalizer()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
     def __call__(self, environ, start_response):
+        environ = dict(environ)
+        trace_id = normalize_trace_id(environ.get('HTTP_X_TRACE_ID'))
+        request_id = secrets.token_hex(12)
+        environ['heima.trace_id'] = trace_id
+        environ['heima.request_id'] = request_id
+        previous = set_trace_id(trace_id)
+        started = time.monotonic()
+        def traced_response(status, headers):
+            headers = headers + [('X-Trace-ID', trace_id), ('X-Request-ID', request_id)]
+            if environ.get('PATH_INFO', '').startswith('/api/'):
+                code = int(status.split()[0])
+                log = LOGGER.warning if code >= 500 else LOGGER.info
+                log('request_completed request_id=%s method=%s status=%s duration_ms=%s',
+                    request_id, environ.get('REQUEST_METHOD', 'GET'), code, round((time.monotonic()-started)*1000))
+            return start_response(status, headers)
+        try:
+            return self._handle_request(environ, traced_response)
+        finally:
+            restore_trace_id(previous)
+
+    def _handle_request(self, environ, start_response):
         response = CookieResponse()
         method = environ.get('REQUEST_METHOD', 'GET')
         path = environ.get('PATH_INFO', '/')
@@ -120,13 +200,16 @@ class MallApplication:
             status, body = error.status_code, self.encode({'detail': error.detail})
         except (ValueError, TypeError, OverflowError) as error:
             status, body = 422, self.encode({'detail': str(error)})
-        except sqlite3.OperationalError:
-            logging.exception('Database operation failed')
+        except sqlite3.OperationalError as error:
+            LOGGER.warning('database_unavailable error_type=%s', type(error).__name__)
             status, body = 503, self.encode({'detail': '数据库暂时繁忙，请稍后重试'})
-        except Exception:
-            logging.exception('Unhandled request error')
+        except Exception as error:
+            LOGGER.error('request_failed error_type=%s', type(error).__name__)
             status, body = 500, self.encode({'detail': '服务暂时不可用，请稍后重试'})
         headers = [('Content-Type', mime), ('Content-Length', str(len(body))), ('Cache-Control', 'no-store' if path.startswith('/api/') else 'no-cache')]
+        # ``start_response`` is the traced wrapper from ``__call__``.  Keep
+        # all response paths, including validation and 404 failures, on the
+        # same trace/logging path.
         start_response(f'{status} {HTTPStatus(status).phrase}', headers + SECURITY_HEADERS + response.headers)
         return [b'' if method == 'HEAD' else body]
 
@@ -165,6 +248,8 @@ class MallApplication:
             except CookieError:
                 pass
             request = SimpleNamespace(cookies={key: item.value for key, item in cookies.items()},
+                                      state=SimpleNamespace(trace_id=environ.get('heima.trace_id', current_trace_id()),
+                                                            request_id=environ.get('heima.request_id', '')),
                                       app=self, client=SimpleNamespace(host=environ.get('REMOTE_ADDR', 'local')),
                                       headers={key[5:].lower().replace('_', '-'): value
                                                for key, value in environ.items() if key.startswith('HTTP_')})

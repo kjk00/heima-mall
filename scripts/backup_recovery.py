@@ -18,6 +18,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.config import load_environment
+from app.json_utils import unique_object
 from app.mysql import MySQLDatabase
 
 FORMAT = 'heima-private-backup-v1'
@@ -71,11 +72,14 @@ def file_digest(path):
 
 
 def regular_files(root):
+    def scan_failed(error):
+        raise BackupError('备份或媒体目录无法完整读取') from error
+
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise BackupError('备份或媒体源必须是普通目录')
     files = []
-    for directory, directories, names in os.walk(root, followlinks=False):
+    for directory, directories, names in os.walk(root, followlinks=False, onerror=scan_failed):
         for name in (*directories, *names):
             mode = (Path(directory) / name).lstat().st_mode
             if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
@@ -132,15 +136,17 @@ def credential_file(settings):
     with tempfile.TemporaryDirectory(prefix='heima-backup-client-') as directory:
         root = private_directory(Path(directory).resolve())
         path = root / 'client.cnf'
+        # mysqldump rejects connect-timeout under [client]; scope it to the mysql CLI group.
         entries = {'user': settings.user, 'password': settings.password,
                    'host': settings.host, 'port': settings.port,
-                   'default-character-set': 'utf8mb4', 'connect-timeout': 5}
+                   'default-character-set': 'utf8mb4'}
         entries['protocol'] = 'SOCKET' if settings.socket else 'TCP'
         if settings.socket:
             entries['socket'] = settings.socket
         with private_file(path) as stream:
             stream.write(('[client]\n' + ''.join(key + '=' + option_value(value) + '\n'
-                                                 for key, value in entries.items())).encode())
+                                                 for key, value in entries.items())
+                          + '\n[mysql]\nconnect-timeout=5\n').encode())
         yield path
 
 
@@ -239,15 +245,23 @@ def write_manifest(root, metadata):
     return manifest
 
 
-def verify_backup(root):
-    root = Path(root)
-    all_files = regular_files(root)
+def read_manifest(root):
+    path = root / 'manifest.json'
+    if root.is_symlink() or path.is_symlink() or not path.is_file():
+        raise BackupError('清单缺失或格式错误')
     try:
-        manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+        manifest = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError):
         raise BackupError('清单缺失或格式错误') from None
     if not isinstance(manifest, dict) or manifest.get('format') != FORMAT:
         raise BackupError('不支持的备份格式')
+    return manifest
+
+
+def verify_backup(root):
+    root = Path(root)
+    all_files = regular_files(root)
+    manifest = read_manifest(root)
     entries = manifest.get('files')
     if not isinstance(entries, dict) or 'database.sql' not in entries:
         raise BackupError('备份缺少数据库校验项')
@@ -270,6 +284,110 @@ def verify_backup(root):
     return manifest
 
 
+def validate_replica_mount(destination, replica):
+    if '..' in replica.parts or any(path.is_symlink() for path in (*replica.parents, replica)):
+        raise BackupError('副本路径不能含符号链接或上级目录跳转')
+    if not replica.is_dir() or not os.path.ismount(replica):
+        raise BackupError('副本目标必须是已挂载目录')
+    if replica.is_relative_to(destination) or destination.is_relative_to(replica):
+        raise BackupError('副本目标必须与主备份目录分离')
+
+
+def completion_time(manifest):
+    try:
+        created = datetime.fromisoformat(manifest['created_at'])
+        if created.tzinfo is None:
+            raise ValueError
+        return created.astimezone(timezone.utc)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise BackupError('备份完成时间无效或缺少时区') from None
+
+
+def latest_snapshot(destination, source_uuid, source_database):
+    latest = None
+    for path in destination.iterdir():
+        if not BACKUP_NAME.fullmatch(path.name):
+            continue
+        manifest = read_manifest(path)
+        identity = manifest.get('source_server_uuid')
+        database = manifest.get('source_database')
+        if not isinstance(identity, str) or not UUID.fullmatch(identity) or not isinstance(database, str) or not database:
+            raise BackupError('已发布备份的来源标识无效')
+        if identity.lower() != source_uuid.lower() or database != source_database:
+            continue
+        created = completion_time(manifest)
+        if latest is None or (created, path.name) > (latest[0], latest[1].name):
+            latest = created, path, manifest
+    if latest is None:
+        raise BackupError('未找到指定实例与数据库的已发布备份')
+    return latest
+
+
+def check_media_coverage(manifest, require_object_store):
+    media = manifest.get('media')
+    store = media.get('object_store') if isinstance(media, dict) else None
+    if not isinstance(store, dict) or media.get('local') != 'included':
+        raise BackupError('备份媒体清单无效')
+    coverage = store.get('coverage')
+    objects = sum(name.startswith('media/object_store/') for name in manifest['files'])
+    if (coverage not in ('configured-bucket-current-objects', 'not-configured', 'excluded-by-operator')
+            or type(store.get('objects')) is not int or store['objects'] != objects):
+        raise BackupError('对象存储覆盖范围或文件数量无效')
+    if coverage != 'configured-bucket-current-objects' and (require_object_store or objects):
+        raise BackupError('备份未包含所需的对象存储快照')
+    return coverage
+
+
+def check_latest(destination, source_uuid, source_database, max_age_seconds, *,
+                 replica=None, min_free_bytes=0, require_object_store=False):
+    if not UUID.fullmatch(source_uuid) or not re.fullmatch('[a-zA-Z0-9_]{1,64}', source_database):
+        raise BackupError('请指定有效的源实例 UUID 和数据库名')
+    if max_age_seconds <= 0 or min_free_bytes < 0:
+        raise BackupError('最大备份年龄须为正数，最低可用空间须为非负数')
+    destination = Path(destination).absolute()
+    if '..' in destination.parts or any(path.is_symlink() for path in (*destination.parents, destination)):
+        raise BackupError('主备份路径不能含符号链接或上级目录跳转')
+    if not destination.is_dir():
+        raise BackupError('主备份目录不可用')
+    if replica is not None:
+        replica = Path(replica).absolute()
+        validate_replica_mount(destination, replica)
+
+    # Select by completion time before hashing. Never fall back to an older
+    # snapshot if verification of the newest published one fails.
+    created, path, manifest = latest_snapshot(destination, source_uuid, source_database)
+    if verify_backup(path) != manifest:
+        raise BackupError('巡检期间主备份清单发生变化')
+    coverage = check_media_coverage(manifest, require_object_store)
+
+    free = {'primary': shutil.disk_usage(destination).free}
+    if replica is not None:
+        try:
+            copied = verify_backup(replica / path.name)
+        except (OSError, BackupError, ValueError):
+            raise BackupError('最新备份的副本缺失或校验失败') from None
+        if copied != manifest:
+            raise BackupError('最新备份的主副本清单不一致')
+        validate_replica_mount(destination, replica)
+        free['replica'] = shutil.disk_usage(replica).free
+    # A large hash pass can overlap a new publication. Avoid holding up a
+    # scheduled backup with a reader lock, and report that the check needs retry.
+    if latest_snapshot(destination, source_uuid, source_database) != (created, path, manifest):
+        raise BackupError('巡检期间最新备份发生变化，请重试')
+    age = (datetime.now(timezone.utc) - created).total_seconds()
+    if age < 0:
+        raise BackupError('备份完成时间晚于当前时间，请检查时钟')
+    if age > max_age_seconds:
+        raise BackupError('最新备份已超过允许的时间窗口')
+    if free['primary'] < min_free_bytes:
+        raise BackupError('主备份目录可用空间不足')
+    if replica is not None and free['replica'] < min_free_bytes:
+        raise BackupError('副本挂载点可用空间不足')
+    return {'status': 'backup-healthy', 'snapshot': path.name, 'created_at': created.isoformat(),
+            'age_seconds': int(age), 'free_bytes': free, 'files': len(manifest['files']),
+            'object_store': coverage, 'replica_verified': replica is not None}
+
+
 @contextmanager
 def backup_lock(destination):
     lock = Path(destination) / '.backup.lock'
@@ -287,17 +405,20 @@ def prune_backups(destination, keep, source_uuid, source_database):
     if not 1 <= keep <= 10000:
         raise BackupError('保留数量必须为1–10000')
     backups = []
+    now = datetime.now(timezone.utc)
     for path in Path(destination).iterdir():
         if path.is_symlink() or not path.is_dir() or not BACKUP_NAME.fullmatch(path.name):
             continue
         try:
             manifest = verify_backup(path)
+            if manifest.get('source_server_uuid') != source_uuid or manifest.get('source_database') != source_database:
+                continue
+            created = completion_time(manifest)
+            check_media_coverage(manifest, require_object_store=False)
         except BackupError:
             continue
-        if (manifest.get('source_server_uuid') == source_uuid
-                and manifest.get('source_database') == source_database
-                and isinstance(manifest.get('created_at'), str)):
-            backups.append((manifest['created_at'], path))
+        if created <= now:
+            backups.append((created, path))
     for _, path in sorted(backups, key=lambda item: (item[0], item[1].name), reverse=True)[keep:]:
         shutil.rmtree(path)
     sync_directory(destination)
@@ -318,10 +439,7 @@ def backup(settings, destination, media_root, *, mysql='mysql', mysqldump='mysql
         raise BackupError('本地媒体目录不存在；请明确正确路径，空媒体也须创建目录')
     if replica is not None:
         replica = Path(replica).absolute()
-        if replica.is_symlink() or not replica.is_dir() or not os.path.ismount(replica):
-            raise BackupError('副本目标必须是已挂载目录；挂载不可用时拒绝写入本机占位目录')
-        if replica == destination or replica.is_relative_to(destination) or destination.is_relative_to(replica):
-            raise BackupError('副本目标必须与主备份目录分离')
+        validate_replica_mount(destination, replica)
     destination = private_directory(destination)
     name = 'backup-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(6)
     with backup_lock(destination):
@@ -452,6 +570,14 @@ def main(argv=None):
     create.add_argument('--mysqldump-bin', default='mysqldump')
     verify = commands.add_parser('verify', help='离线核对完整清单与SHA256')
     verify.add_argument('--backup', type=Path, required=True)
+    check = commands.add_parser('check-latest', help='离线巡检最新备份、可用空间及可选挂载副本')
+    check.add_argument('--destination', type=Path, required=True)
+    check.add_argument('--source-uuid', required=True)
+    check.add_argument('--source-database', required=True)
+    check.add_argument('--max-age-seconds', type=int, required=True)
+    check.add_argument('--min-free-bytes', type=int, default=0)
+    check.add_argument('--replica-mount', type=Path)
+    check.add_argument('--require-object-store', action='store_true')
     restore = commands.add_parser('restore-check', help='仅向独立MySQL实例的新库恢复验证')
     restore.add_argument('--backup', type=Path, required=True)
     restore.add_argument('--target-host', required=True)
@@ -466,6 +592,10 @@ def main(argv=None):
         if args.command == 'verify':
             manifest = verify_backup(args.backup)
             result = {'status': 'verified', 'files': len(manifest['files'])}
+        elif args.command == 'check-latest':
+            result = check_latest(args.destination, args.source_uuid, args.source_database, args.max_age_seconds,
+                                  replica=args.replica_mount, min_free_bytes=args.min_free_bytes,
+                                  require_object_store=args.require_object_store)
         else:
             load_environment()
             if os.getenv('DATABASE_BACKEND', 'mysql') != 'mysql':

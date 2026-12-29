@@ -16,7 +16,8 @@ SEARCH_SERVICE_ENVIRONMENT = {
     if key in os.environ
 }
 
-for _key in ('REDIS_URL', 'ELASTICSEARCH_URL', 'RABBITMQ_URL', 'MONGODB_URL', 'OSS_ENDPOINT', 'PHOTO_SEARCH_API_KEY'):
+for _key in ('REDIS_URL', 'SESSION_REDIS_URL', 'ELASTICSEARCH_URL', 'RABBITMQ_URL',
+             'MONGODB_URL', 'OSS_ENDPOINT', 'PHOTO_SEARCH_API_KEY'):
     os.environ[_key] = ''
 
 # Never read or update the shop's real image index from a test application.

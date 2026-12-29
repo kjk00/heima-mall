@@ -129,6 +129,43 @@ test('confirmed recovery clears exact intent and shows original order',async()=>
   const e=checkout();await e.submit();const base=e.respond;e.respond=(url,options)=>url.includes('by-idempotency')?response(order()):url.startsWith('/api/orders?')?response({items:[order()],total:1,page_size:12}):base(url,options);
   await e.run('recoverPendingCheckout()');await tick();assert.equal(e.saved(),null);assert.equal(e.element('#pending-checkout-notice').hidden,true);assert.equal(e.element('#orders-dialog').open,true);assert.match(e.element('#orders-list').innerHTML,/ORDER-1/);assert.equal(e.posts.length,1);
 });
+test('recovered orders show their current status and preserve later additions if cart refresh fails',async()=>{
+  for (const [status, expired, message] of [['cancelled',true,'已过期'], ['cancelled',false,'已取消'], ['paid',false,'已支付'], ['pending',false,'待支付']]) {
+    const e = checkout();
+    await e.submit();
+    const savedOrder = {...order(), status, is_expired:expired};
+    const added = {...product(9), quantity:1};
+    e.state.cart.groups[0].items = [added];
+    e.state.cart.items = [added];
+    const base = e.respond;
+    e.respond = async (url, options) => {
+      if (url.includes('by-idempotency')) return response(savedOrder);
+      if (url === '/api/cart') throw new Error('offline');
+      if (url.startsWith('/api/orders?')) return response({items:[savedOrder],total:1,page_size:12});
+      return base(url, options);
+    };
+    await e.run('recoverPendingCheckout()');
+    await tick();
+    assert.equal(e.saved(), null);
+    assert.equal(e.state.cart.groups[0]?.items[0].id, added.id);
+    assert.ok(e.element('#toast').textContent.includes(message));
+    assert.match(e.element('#toast').textContent, /购物车刷新失败/);
+    assert.equal(e.element('#orders-list').innerHTML.includes('data-action="pay-order"'), status === 'pending');
+  }
+});
+test('expired checkout POST retry clears the intent without inviting payment or clearing the cart',async()=>{
+  const e = checkout();
+  await e.submit();
+  const expired = {...order(), status:'cancelled', is_expired:true};
+  const base = e.respond;
+  e.respond = async (url, options={}) => options.method === 'POST' ? response(expired) : base(url, options);
+  await e.submit();
+  await tick();
+  assert.equal(e.saved(), null);
+  assert.equal(e.state.cart.count, 1);
+  assert.match(e.element('#toast').textContent, /已过期/);
+  assert.doesNotMatch(e.element('#toast').textContent, /演示支付/);
+});
 test('secondary refresh failure preserves confirmed success and removed intent',async()=>{
   const e=checkout();e.respond=async(url,options={})=>options.method==='POST'?response(order()):Promise.reject(new Error('refresh failed'));
   e.run('loadProducts = async () => { throw new Error(); }');await e.submit();await tick();
