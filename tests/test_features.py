@@ -48,6 +48,30 @@ class FeaturesTests(unittest.TestCase):
         self.assertEqual(self.ok(self.user.get('/api/addresses'))[0]['is_default'],1)
         self.assertEqual(self.ok(self.user.get('/api/orders/'+o['id']))['recipient'],'公司')
 
+    def test_reviewed_checkout_requires_the_displayed_address_and_replays_after_deletion(self):
+        saved = self.address()
+        path = f"/api/addresses/{saved['id']}"
+        displayed = {key: saved[key] for key in ('recipient', 'phone', 'address')}
+        cart = self.ok(self.user.post('/api/cart', {'product_id': 1}))
+        group = cart['groups'][0]
+        self.ok(self.user.post('/api/coupons/1/claim'))
+        payload = dict(displayed, address_id=saved['id'], coupon_id=1, store_id=group['store_id'],
+                       cart_revision=group['cart_revision'], idempotency_key='review-address-order-001')
+        for key, value in [('recipient', '新收件人'), ('phone', '13700000000'), ('address', '另一处测试收货地址')]:
+            with self.subTest(key=key):
+                self.ok(self.user.request('PUT', path, displayed | {key: value}))
+                result = self.user.post('/api/orders', payload)
+                self.assertEqual(result['status'], 409)
+                self.assertIn('收货信息', result['json']['detail'])
+                self.assertEqual(self.ok(self.user.get('/api/orders'))['total'], 0)
+                self.assertEqual(self.ok(self.user.get('/api/cart')), cart)
+                self.assertIsNone(self.ok(self.user.get('/api/coupons'))[-1]['used_order_id'])
+        payload['address'] = '另一处测试收货地址'
+        order = self.ok(self.user.post('/api/orders', payload), 201)
+        self.assertEqual((order['address'], order['discount']), (payload['address'], 1000))
+        self.ok(self.user.request('DELETE', path))
+        self.assertEqual(self.ok(self.user.post('/api/orders', payload), 201)['id'], order['id'])
+
     def test_checkout_cannot_use_another_users_address_and_saves_manual_once(self):
         a=self.address(client=self.other)
         self.ok(self.user.post('/api/cart',{'product_id':1}))

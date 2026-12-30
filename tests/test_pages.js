@@ -250,5 +250,28 @@ if(require.main===module)(async()=>{
   failed.respond=async()=>response({detail:'推荐不可用'},503);await failed.focusSearch();
   assert.ok(failed.element('#search-recent').innerHTML.includes('离线搜索'));
   assert.ok(failed.element('#search-suggestion-content').innerHTML.includes('推荐暂时无法加载'));
+  const gallery = environment(), uploaded='/media/'+'a'.repeat(64)+'.png';
+  gallery.respond=async()=>response({...product(),images:[
+    {image:'headphones',alt:'正面',kind:'gallery'},
+    {image:uploaded,alt:'侧面 <script>',kind:'gallery'},
+    {image:'coffee',alt:'包装 & 说明',kind:'detail'}]});
+  await gallery.pages.product(1);
+  assert.match(gallery.element('#product-detail').innerHTML,/商品图文详情/);
+  assert.match(gallery.element('#product-detail').innerHTML,/侧面 &lt;script&gt;/);
+  assert.doesNotMatch(gallery.element('#product-detail').innerHTML,/侧面 <script>/);
+  await gallery.click({pageAction:'gallery-next'});
+  assert.equal(gallery.element('#gallery-main').src,uploaded+'?size=detail');
+  assert.equal(gallery.element('#gallery-main').alt,'侧面 <script>');
+  assert.equal(gallery.element('#gallery-position').textContent,'2 / 2');
+  await gallery.click({pageAction:'gallery-zoom'});
+  assert.equal(gallery.element('#product-image-dialog').open,true);
+  assert.equal(gallery.element('#gallery-zoom-image').src,uploaded);
+  await gallery.click({pageAction:'gallery-next'});
+  assert.equal(gallery.element('#gallery-position').textContent,'1 / 2');
+  await gallery.click({pageAction:'gallery-prev'});
+  assert.equal(gallery.element('#gallery-position').textContent,'2 / 2');
+  await gallery.click({pageAction:'gallery-select',index:'0'});
+  assert.equal(gallery.element('#gallery-main').src,'/static/images/headphones.svg');
+  assert.equal(gallery.run("image({image:'watch.webp'})"),'/static/images/watch.webp');
   console.log('Page and search checks passed: navigation, recent query persistence, replay, isolation, clearing, escaping, and storage failures');
 })().catch(err=>{console.error(err);process.exitCode=1;});

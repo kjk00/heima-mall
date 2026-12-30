@@ -1,4 +1,4 @@
-// Real browser acceptance for N4 admin logs/audit UX; invoked by test_admin_logs_browser.py.
+// Admin logs/audit and buyer checkout share one disposable FastAPI app and Chrome profile.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -28,6 +28,126 @@ function runDb(action, ...values) {
     '    print("ok")',
   ].join('\n');
   return execFileSync(pythonBin, ['-c', source, dbPath, action, ...values.map(String)], {encoding: 'utf8'}).trim();
+}
+
+async function checkBuyerCheckout({evaluate, until, click}) {
+  await send('Page.navigate', {url: origin + '/products/6'});
+  await until('!!document.querySelector("#product-detail [data-action=add]")', 'buyer product ready');
+  await click('#product-detail [data-action="add"]');
+  await until('document.querySelector("#auth-dialog").open');
+  await click('[data-auth="register"]');
+  await evaluate(`(() => {
+    const form = document.querySelector('#auth-form');
+    form.elements.name.value = '结算测试买家';
+    form.elements.phone.value = '13900007654';
+    form.elements.password.value = crypto.randomUUID();
+    form.requestSubmit();
+  })()`);
+  await until('document.querySelector("#cart-count").textContent === "1"', 'registration resumes pending addition');
+
+  async function review(quantity) {
+    await click('#cart-button');
+    await until('document.querySelector("#cart-dialog").open');
+    await click('#cart-items [data-action="checkout"]');
+    await until('document.querySelector("#checkout-dialog").open && !state.checkoutLoading && !document.querySelector("#checkout-form [type=submit]").disabled', 'checkout choices ready');
+    assert.match(await evaluate('document.querySelector("#checkout-store-name").textContent'), new RegExp(quantity + ' 件'));
+  }
+
+  await review(1);
+  await evaluate(`document.querySelector('#checkout-form [name="address"]').value = '隔离浏览器测试地址'`);
+  // Simulate another client adding one unit without refreshing the open checkout page.
+  const updated = await evaluate(`api('/cart', {method: 'POST', body: JSON.stringify({product_id: 6, quantity: 1})})`);
+  assert.equal(updated.count, 2);
+  await click('#checkout-form [type="submit"]');
+  await until(`document.querySelector('#checkout-error').textContent.includes('重新打开购物车核对') &&
+    document.querySelector('#checkout-form [type="submit"]').disabled && !state.checkoutSubmitting`, 'stale checkout rejected');
+  assert.equal(await evaluate("api('/orders').then(page => page.total)"), 0);
+  assert.equal(await evaluate('document.querySelector("#pending-checkout-notice").hidden'), true);
+
+  await click('[data-close="checkout-dialog"]');
+  await review(2);
+  await click('#checkout-form [type="submit"]');
+  await until(`document.querySelector('#orders-dialog').open && document.querySelector('#orders-list .order-card') &&
+    document.querySelector('#cart-count').textContent === '0'`, 'confirmed checkout');
+  const orders = await evaluate("api('/orders')");
+  assert.equal(orders.total, 1);
+  assert.equal(orders.items[0].total, updated.total);
+  assert.equal(orders.items[0].items[0].quantity, 2);
+  await click('[data-close="orders-dialog"]');
+  await click('#account-button');
+  await click('#logout-button');
+  await until('!document.querySelector("#account-dialog").open && !state.user');
+  assert.equal(await evaluate('document.querySelector("#orders-list").childElementCount'), 0);
+  assert.equal(await evaluate('document.querySelector("#checkout-form").elements.address.value'), '');
+}
+
+async function checkProductImageEditor({evaluate, until, click}) {
+  await evaluate('openProductEditor()');
+  await until('document.querySelector("#product-editor").open');
+  const upload = async (selector, filenames, count) => {
+    const {root} = await send('DOM.getDocument');
+    const {nodeId} = await send('DOM.querySelector', {nodeId:root.nodeId, selector});
+    await send('DOM.setFileInputFiles', {nodeId, files:filenames.map(name=>path.join(directory,name))});
+    await until('!state.uploadBusy && state.productImages.length === ' + count, 'picture upload finished');
+  };
+  await upload('#product-gallery-upload',['gallery-a.png','gallery-b.png'],3);
+  await click('[data-image-command="cover"][data-index="1"]');
+  await click('[data-image-command="remove"][data-index="0"]');
+  await upload('#product-detail-upload',['gallery-a.png'],3);
+  await evaluate("document.querySelector('[data-image-alt=\"1\"]').value='另一角度';document.querySelector('[data-image-alt=\"1\"]').dispatchEvent(new Event('input',{bubbles:true}))");
+  await evaluate("document.querySelector('#product-form').elements.name.value='图片浏览器验收';document.querySelector('#product-form').elements.description.value='仅供隔离测试的图片商品';document.querySelector('#product-form').requestSubmit()");
+  await until('!document.querySelector("#product-editor").open && !document.querySelector("#product-save").disabled', 'gallery product saved');
+  const created = await evaluate("api('/admin/products?q='+encodeURIComponent('图片浏览器验收')).then(page=>page.items[0])");
+  assert(created?.id);
+  const detail = await evaluate("api('/admin/products/"+created.id+"')");
+  assert.equal(detail.images.length,3);
+  assert.equal(detail.images[0].image,detail.image);
+  assert.equal(detail.images.filter(item=>item.kind==='gallery').length,2);
+  return created.id;
+}
+
+async function checkPublicGallery(productId,{evaluate,until,click}) {
+  await send('Page.navigate',{url:origin+'/products/'+productId});
+  await until('!!document.querySelector("#gallery-main") && document.querySelectorAll(".gallery-thumbnails button").length === 2', 'public gallery loaded');
+  const main=await evaluate('document.querySelector("#gallery-main").src');
+  await click('[data-page-action="gallery-next"]');
+  assert.notEqual(await evaluate('document.querySelector("#gallery-main").src'),main);
+  assert.equal(await evaluate('document.querySelector("#gallery-position").textContent'),'2 / 2');
+  await click('[data-page-action="gallery-zoom"]');
+  await until('document.querySelector("#product-image-dialog").open');
+  assert.equal(await evaluate('document.querySelector("#gallery-zoom-image").src.includes("?size=")'),false);
+  await click('[data-close="product-image-dialog"]');
+  const dimensions=await evaluate("fetch(document.querySelector('#gallery-main').src.replace('size=detail','size=thumb')).then(r=>r.blob()).then(createImageBitmap).then(p=>({w:p.width,h:p.height}))");
+  assert(Math.max(dimensions.w,dimensions.h)<=320);
+  assert.equal(await evaluate('document.querySelectorAll(".product-detail-pictures img").length'),1);
+}
+
+async function checkStorefrontLayout({evaluate, until}) {
+  await send('Page.navigate', {url:origin + '/'});
+  await until('document.querySelectorAll(".product-card").length > 0', 'storefront layout ready');
+  for (const width of [320, 390, 768, 1024, 1440]) {
+    await send('Emulation.setDeviceMetricsOverride', {width,height:900,deviceScaleFactor:1,mobile:false});
+    const layout = await evaluate('({width:innerWidth,scroll:document.documentElement.scrollWidth,' +
+      'columns:getComputedStyle(document.querySelector(".product-grid")).gridTemplateColumns.split(" ").length})');
+    assert(layout.scroll <= layout.width + 1, 'whole-page overflow at ' + width);
+    assert.equal(layout.columns, width <= 650 ? 2 : width <= 900 ? 3 : 4);
+  }
+  await send('Emulation.setDeviceMetricsOverride', {width:390,height:844,deviceScaleFactor:1,mobile:false});
+  const large = await evaluate('(() => {' +
+    'document.documentElement.setAttribute("data-personal-font","large");' +
+    'const fits=document.documentElement.scrollWidth <= innerWidth + 1;' +
+    'document.documentElement.setAttribute("data-personal-font","standard");return fits;})()');
+  assert(large, 'large-text mobile storefront fits the viewport');
+  const contrast = await evaluate('(() => {' +
+    'document.documentElement.setAttribute("data-personal-theme","dark");' +
+    'const luminance=color=>{const rgb=color.match(/[0-9.]+/g).slice(0,3).map(v=>Number(v)/255)' +
+    '.map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);return rgb[0]*.2126+rgb[1]*.7152+rgb[2]*.0722;};' +
+    'const foreground=luminance(getComputedStyle(document.querySelector("#hero-title")).color);' +
+    'const background=luminance(getComputedStyle(document.querySelector(".hero")).backgroundColor);' +
+    'document.documentElement.setAttribute("data-personal-theme","light");' +
+    'return (Math.max(foreground,background)+.05)/(Math.min(foreground,background)+.05);})()');
+  assert(contrast >= 4.5, 'hero heading stays readable in dark mode');
+  await send('Emulation.setDeviceMetricsOverride', {width:1365,height:1000,deviceScaleFactor:1,mobile:false});
 }
 
 async function main() {
@@ -199,6 +319,9 @@ async function main() {
   await click('#audit-table [data-action="refresh"]');
   await until(`document.querySelector('#audit-total').textContent === '6' && document.querySelector('#audit-table').textContent.includes('order_cancel') && ${idle('audit')}`);
 
+  const galleryProduct = await checkProductImageEditor({evaluate,until,click});
+  await evaluate('navigate("audit")');
+  await until('!document.querySelector("#admin-refresh").disabled');
   // 4. Losing super scope redirects to the super login entry; store-only scope and 403 keep identity.
   runDb('permission', 'admin', 0, storeId, phone);
   await click('#admin-refresh');
@@ -220,6 +343,9 @@ async function main() {
   await click('#admin-refresh');
   await until('location.pathname === "/admin/login" && location.search.includes("reason=expired") && !!document.querySelector("#admin-login-form")', 'expired session redirected to store login');
 
+  await checkPublicGallery(galleryProduct,{evaluate,until,click});
+  await checkBuyerCheckout({evaluate, until, click});
+  await checkStorefrontLayout({evaluate, until});
   assert.deepEqual(violations, []);
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({browser: 'chrome', logs_and_audit_flows: 5, csp_violations: violations.length, script_errors: errors.length}));

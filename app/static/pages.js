@@ -26,12 +26,53 @@
     $('.collection-banner').hidden=view==='store';
     if(view!=='home')document.querySelectorAll('[data-nav]').forEach(b=>b.classList.remove('active'));
   }
+  function galleryItems(p) {
+    const rows=p.images?.filter(item=>item.kind==='gallery');
+    return rows?.length?rows:[{image:p.image,alt:p.name,kind:'gallery'}];
+  }
+  function galleryHTML(p) {
+    const rows=galleryItems(p);
+    page.galleryIndex=0;
+    return '<section class="product-gallery" aria-label="商品图片"><div class="detail-picture" style="background:' + e(p.color) + '">' +
+      '<button type="button" data-page-action="gallery-zoom" aria-label="放大查看商品图片"><img id="gallery-main" width="640" height="640" fetchpriority="high" src="' + image(rows[0], 'detail') + '" alt="' + e(rows[0].alt||p.name) + '"></button></div>' +
+      '<div class="gallery-controls"><button type="button" data-page-action="gallery-prev" aria-label="上一张图片">‹</button><span id="gallery-position" aria-live="polite">1 / ' + rows.length + '</span><button type="button" data-page-action="gallery-next" aria-label="下一张图片">›</button></div>' +
+      '<div class="gallery-thumbnails" aria-label="选择商品图片">' + rows.map((item,index) => '<button type="button" data-page-action="gallery-select" data-index="' + index + '" aria-label="查看第' + (index+1) + '张图片" aria-pressed="' + (index===0) + '"><img loading="lazy" width="80" height="80" src="' + image(item) + '" alt="' + e(item.alt||p.name) + '"></button>').join('') + '</div>' +
+      '<dialog id="product-image-dialog" class="dialog product-image-dialog" aria-label="商品图片大图"><button type="button" data-close="product-image-dialog" aria-label="关闭大图">关闭 ×</button><img id="gallery-zoom-image" alt=""></dialog></section>';
+  }
+  function selectGallery(index) {
+    const p=page.productData;
+    if(!p||page.view!=='product'||!Number.isInteger(index))return;
+    const rows=galleryItems(p);
+    page.galleryIndex=(index%rows.length+rows.length)%rows.length;
+    const item=rows[page.galleryIndex];
+    $('#gallery-main').src=image(item,'detail');$('#gallery-main').alt=item.alt||p.name;
+    $('#gallery-position').textContent=(page.galleryIndex+1)+' / '+rows.length;
+    document.querySelectorAll('[data-page-action="gallery-select"]').forEach((button,i)=>button.setAttribute('aria-pressed',String(i===page.galleryIndex)));
+  }
+  document.addEventListener('keydown',event=>{
+    if(!event.target.closest?.('.product-gallery')||event.altKey||event.ctrlKey||event.metaKey)return;
+    if(event.key==='ArrowLeft'||event.key==='ArrowRight'){
+      event.preventDefault();selectGallery(page.galleryIndex+(event.key==='ArrowLeft'?-1:1));
+    }
+  });
+  let swipe=null;
+  document.addEventListener('pointerdown',event=>{
+    if(event.pointerType==='touch'&&event.target.closest?.('.product-gallery .detail-picture'))swipe={x:event.clientX,y:event.clientY,id:event.pointerId};
+  });
+  document.addEventListener('pointercancel',()=>{swipe=null;});
+  document.addEventListener('pointerup',event=>{
+    const start=swipe;swipe=null;
+    if(!start||start.id!==event.pointerId||Math.abs(event.clientX-start.x)<50||Math.abs(event.clientY-start.y)>40)return;
+    selectGallery(page.galleryIndex+(event.clientX<start.x?1:-1));
+  });
   function productHTML(p){
     page.productData=p;
     const delivery=p.store_shipping_fee===0||p.free_shipping_threshold===0?'本店免运费':`本店商品满 ¥${money(p.free_shipping_threshold)} 包邮，不足收取 ¥${money(p.store_shipping_fee)} 运费`;
     const paramsHTML=(p.params&&p.params.length)?`<section class="product-params-section"><h2>商品参数</h2><table class="params-table"><tbody>${p.params.map(it=>`<tr><th>${e(it.name)}</th><td>${e(window.MallPreferences ? window.MallPreferences.weightParameter(it.name,it.value) : it.value)}</td></tr>`).join('')}</tbody></table></section>`:'';
+    const pictureDetails=(p.images||[]).filter(item=>item.kind==='detail');
+    const pictureDetailsHTML=pictureDetails.length?'<section class="product-detail-pictures" aria-label="商品图文详情">'+pictureDetails.map(item=>'<figure><img loading="lazy" decoding="async" src="'+image(item,'detail')+'" alt="'+e(item.alt||p.name)+'">'+(item.alt?'<figcaption>'+e(item.alt)+'</figcaption>':'')+'</figure>').join('')+'</section>':'';
     const detailHTML=p.detail_html?`<section class="product-detail-html-section"><h2>详情介绍</h2><div class="detail-html">${p.detail_html}</div></section>`:'';
-    return `<div class="detail-layout"><div class="detail-picture" style="background:${e(p.color)}"><img src="${image(p)}" alt="${e(p.name)}"></div><div class="detail-info"><div class="detail-category">${e(p.category)}${p.badge?` · ${e(p.badge)}`:''}</div><h1>${e(p.name)}</h1><p class="detail-subtitle">${e(p.subtitle)}</p><div class="product-price"><span class="currency">¥</span>${price(p.price)}${p.original_price>p.price?`<span class="original-price">¥${price(p.original_price)}</span>`:''}</div><dl class="detail-metrics"><div><dt>商品编号</dt><dd>${p.id}</dd></div><div><dt>可售库存</dt><dd>${p.stock} 件</dd></div><div><dt>商品销量</dt><dd>${p.sales} 件</dd></div></dl><p class="detail-delivery">${icon('truck')}<span>${delivery}</span></p><button class="button primary full" data-action="add" data-id="${p.id}" ${p.stock&&!state.catalogReadOnly&&!p.read_only?'':'disabled'}>${icon('plus')} ${state.catalogReadOnly||p.read_only?'只读快照，暂不可购买':p.stock?'加入购物车':'暂时售罄'}</button><p class="modal-hint">演示商品，支付不会产生真实扣款。</p></div></div><section class="product-description-section"><h2>商品信息</h2><p>${e(p.description)}</p></section>${paramsHTML}${detailHTML}<section class="product-store-card"><div class="detail-store-heading"><span class="suggestion-store-icon">店</span><div><h2>${e(p.store_name)}</h2><p>${e(p.store_description||'欢迎浏览本店好物')}</p>${p.store_phone?`<small>客服电话：${e(p.store_phone)}</small>`:''}</div></div><div class="feature-actions"><button class="button primary" data-search-store="${p.store_id}">进入店铺 ${icon('arrow-right')}</button><button class="button outline" data-feature="support" data-store="${p.store_id}">联系本店客服</button></div></section>`;
+    return `<div class="detail-layout">${galleryHTML(p)}<div class="detail-info"><div class="detail-category">${e(p.category)}${p.badge?` · ${e(p.badge)}`:''}</div><h1>${e(p.name)}</h1><p class="detail-subtitle">${e(p.subtitle)}</p><div class="product-price"><span class="currency">¥</span>${price(p.price)}${p.original_price>p.price?`<span class="original-price">¥${price(p.original_price)}</span>`:''}</div><dl class="detail-metrics"><div><dt>商品编号</dt><dd>${p.id}</dd></div><div><dt>可售库存</dt><dd>${p.stock} 件</dd></div><div><dt>商品销量</dt><dd>${p.sales} 件</dd></div></dl><p class="detail-delivery">${icon('truck')}<span>${delivery}</span></p><button class="button primary full" data-action="add" data-id="${p.id}" ${p.stock&&!state.catalogReadOnly&&!p.read_only?'':'disabled'}>${icon('plus')} ${state.catalogReadOnly||p.read_only?'只读快照，暂不可购买':p.stock?'加入购物车':'暂时售罄'}</button><p class="modal-hint">演示商品，支付不会产生真实扣款。</p></div></div><section class="product-description-section"><h2>商品信息</h2><p>${e(p.description)}</p></section>${paramsHTML}${detailHTML}${pictureDetailsHTML}<section class="product-store-card"><div class="detail-store-heading"><span class="suggestion-store-icon">店</span><div><h2>${e(p.store_name)}</h2><p>${e(p.store_description||'欢迎浏览本店好物')}</p>${p.store_phone?`<small>客服电话：${e(p.store_phone)}</small>`:''}</div></div><div class="feature-actions"><button class="button primary" data-search-store="${p.store_id}">进入店铺 ${icon('arrow-right')}</button><button class="button outline" data-feature="support" data-store="${p.store_id}">联系本店客服</button></div></section>`;
   }
   async function product(id,{updateUrl=true}={}){
     if(!Number.isSafeInteger(id)||id<1)throw new Error('商品编号不正确');
@@ -120,6 +161,14 @@
   }
   document.addEventListener('click',async event=>{
     const button=event.target.closest('[data-page-action]');if(!button||button.disabled)return;
+    const action=button.dataset.pageAction;
+    if(action==='gallery-select'){selectGallery(Number(button.dataset.index));return;}
+    if(action==='gallery-next'||action==='gallery-prev'){selectGallery(page.galleryIndex+(action==='gallery-next'?1:-1));return;}
+    if(action==='gallery-zoom'){
+      const item=galleryItems(page.productData)[page.galleryIndex];
+      $('#gallery-zoom-image').src=image(item,'original');$('#gallery-zoom-image').alt=item.alt||page.productData.name;
+      showDialog('product-image-dialog');return;
+    }
     button.disabled=true;
     try{
       if(button.dataset.pageAction==='browse')await browse();

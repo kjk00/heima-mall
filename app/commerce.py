@@ -14,6 +14,8 @@ from app.order_expiration import EXPIRED_MESSAGE, expire_locked_order
 from app.schemas import AddressInput, checkout_fingerprint
 from app.shops import store_row
 
+STALE_CART = '购物车商品、数量或费用已变化，请重新打开购物车核对后再结算'
+
 
 class Commerce:
     OPERATIONS = frozenset({'add_cart', 'update_cart', 'remove_cart', 'checkout', 'pay', 'cancel', 'receive'})
@@ -94,6 +96,8 @@ class Commerce:
                 'JOIN products p ON p.id=c.product_id WHERE c.user_id=?' + cart_scope + ' ORDER BY c.product_id',
                 cart_args)).fetchall()
             if not items:
+                if payload.cart_revision is not None:
+                    raise MallError(409, STALE_CART)
                 raise MallError(400, '所选店铺的购物车为空' if payload.store_id is not None else '购物车为空，请先选购商品')
             # Acquire every product lock in deterministic order before catalog writes.
             await connection.lock_products(item['product_id'] for item in items)
@@ -117,11 +121,19 @@ class Commerce:
                     raise MallError(409, f"{item['name']} 库存不足")
             subtotal = sum(item['price'] * item['quantity'] for item in rows)
             shipping = 0 if subtotal >= store['free_shipping_threshold'] else store['shipping_fee']
+            if payload.cart_revision is not None and payload.cart_revision != logic.cart_revision(
+                    user['id'], store_id, rows, shipping):
+                raise MallError(409, STALE_CART)
             if payload.coupon_id:
                 await connection.lock_coupon(payload.coupon_id)
             discount = await features.coupon_discount(payload.coupon_id, subtotal, user, connection, store_id)
-            address = await features.address_row(payload.address_id, user, connection) if payload.address_id else {
-                'recipient': payload.recipient, 'phone': payload.phone, 'address': payload.address}
+            address = {'recipient': payload.recipient, 'phone': payload.phone, 'address': payload.address}
+            if payload.address_id:
+                saved = await features.address_row(payload.address_id, user, connection)
+                # Legacy clients may send placeholder fields when selecting a saved address.
+                if payload.cart_revision is not None and any(saved[key] != value for key, value in address.items()):
+                    raise MallError(409, '已保存的收货信息已变化，请重新选择地址并核对后再提交')
+                address = saved
             order_id = 'HM' + time.strftime('%Y%m%d') + secrets.token_hex(6).upper()
             await connection.execute('INSERT INTO orders(id,user_id,subtotal,shipping_fee,total,recipient,phone,address,'
                 'idempotency_key,discount,coupon_id,store_id,store_name,request_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',

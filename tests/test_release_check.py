@@ -21,7 +21,8 @@ class ReleaseCheckTests(unittest.TestCase):
         with patch.object(release_check, 'command') as run:
             self.assertEqual(release_check.main([]), 0)
         self.assertEqual([entry.args[0] for entry in run.call_args_list], [
-            'Python regression suite', 'JavaScript regression suite', 'Whitespace and patch validation'])
+            'Python regression suite', 'JavaScript regression suite',
+            'Bundled product image integrity', 'Whitespace and patch validation'])
 
         failure = subprocess.CalledProcessError(2, ['pytest'])
         with patch.object(release_check.subprocess, 'run', side_effect=failure), \

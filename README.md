@@ -5,11 +5,14 @@
 2026-12-01 审查的 18 项修复、回归结果与升级配置见 [修复记录](docs/PROJECT_REVIEW_FIXES_2026-12-01.md)。
 
 参考 Saleor 的结算批处理、商品锁范围和审计快照优化，见 [设计对照与验证结果](docs/saleor-inspired-optimizations.md)。
-各节点的目标、状态与 N1–N10 验收记录见 [优化计划](docs/optimization-roadmap.md)。
-本地发布前回归可运行 `.venv/bin/python scripts/release_check.py`；含真实 Chrome（图片裁剪、后台日志/审计）时加 `--browser`。发布检查会屏蔽外部服务测试开关，真实服务测试通过专项命令单独运行。
+商城与管理中心的界面改造、开源设计参考和响应式验证见 [UI 改造说明](docs/ui-redesign.md)。
+各节点的目标、状态与验收记录见 [优化计划](docs/optimization-roadmap.md)。
+本地发布前回归可运行 `.venv/bin/python scripts/release_check.py`；含真实 Chrome（图片裁剪、后台日志与审计、买家结算）时加 `--browser`。发布检查会屏蔽外部服务测试开关，真实服务测试通过专项命令单独运行。
 在恢复库上验证商城登录、搜索、商品图片、下单和退款，运行 `.venv/bin/python scripts/isolated_recovery_drill.py --with-app`。此模式使用一次性 MySQL、MinIO、Elasticsearch 和 RabbitMQ 容器。镜像要求和其他演练模式见 [隔离演练说明](docs/resilience.md#本机可重复的真实隔离演练)。
 
 ## 立即运行
+
+完整的一键部署、日常运行和服务器配置见 [部署与运行文档](DEPLOYMENT.md)。已安装 Python 3.12+ 和 Docker Compose v2 时，可直接运行 `python3 scripts/deploy.py`。
 
 需要 **Python 3.12 或更高版本、MySQL 8.0.16 或更高版本**。先启动本地 MySQL，并在项目根目录配置连接：
 
@@ -46,7 +49,7 @@ macOS 也可以在 Finder 中双击项目里的 `start.command`，它会自动�
 - 可交互的接口文档：<http://127.0.0.1:8000/docs>
 - OpenAPI：<http://127.0.0.1:8000/openapi.json>
 
-首次启动自动创建配置的 MySQL 数据库与 InnoDB 表，导入 12 件演示商品及演示店铺。再次启动会保留用户、购物车、订单和库存。初始化账号需要建库、建表及创建触发器权限；可先用本地管理账号初始化，再设置 `MYSQL_INITIALIZE_SCHEMA=0` 并使用具备读写业务表权限的账号运行。图片、图标和字体设置均在本地，无需外部图床或 CDN。
+首次启动自动创建配置的 MySQL 数据库与 InnoDB 表，导入 20 件演示商品及演示店铺。再次启动会保留用户、购物车、订单和库存。初始化账号需要建库、建表及创建触发器权限；可先用本地管理账号初始化，再设置 `MYSQL_INITIALIZE_SCHEMA=0` 并使用具备读写业务表权限的账号运行。图片、图标和字体设置均在本地，无需外部图床或 CDN。
 
 待支付订单的支付期限为创建后 **15 分钟**。商城运行时每 5 秒检查超时订单，自动取消并恢复预留库存、释放优惠券；启动时会补处理停机期间过期的订单。支付接口在事务中再次检查期限，满 15 分钟后拒绝支付。订单窗口显示剩余支付时间，超时关闭后显示“已过期”；接口保留 `status=cancelled`，通过 `is_expired` 区分超时与手动取消，并返回 `payment_expires_at` 和 `server_time`。
 
@@ -112,7 +115,7 @@ python3 manage_admin.py --generate-store-admins
 - **经营概览**：真实订单的支付总额、订单数、用户数、在售商品数、近 7 天下单趋势、待发货和库存提醒。日期按北京时间统计。
 - **店铺管理**：终端管理员可新增和管理所有店铺；店铺管理员只管理本店名称、介绍、客服电话、基础运费、包邮门槛及营业状态，查看本店商品、订单、净实付金额和客服会话。
 - **商品管理**：新增、编辑、选择所属店铺、分类、售价与划线价、可售库存、商品详情、标签、背景色、上下架和搜索分页。商品、订单与客服会话均可按店铺筛选。
-- **商品图片**：选择本地素材，或上传最大 2 MB 的静态 PNG、JPEG、WebP 图片。发布前验证并解码图片，限制每边最多10000像素、总计最多1600万像素；截断文件与伪造文件头被拒绝。未安装 Pillow 的旧后端只支持经校验的非交错PNG。上传图片存放在数据库所在目录的 `uploads/` 中。
+- **商品图片**：选择本地素材，或上传最大 2 MB 的静态 PNG、JPEG、WebP 图片。相册含主图最多 9 张，另支持 20 张详情图，可批量上传、排序、设置主图和填写图片说明；单张上传失败时保留本批已成功的图片。商城详情页支持缩略图选择、左右切图、触屏滑动及原图放大。发布前验证并解码图片，限制每边最多10000像素、总计最多1600万像素；截断文件与伪造文件头被拒绝。未安装 Pillow 的旧后端只支持经校验的非交错PNG。上传图片存放在数据库所在目录的 `uploads/` 中。
 - **订单管理**：搜索、状态筛选、订单详情、关闭未支付订单、填写物流公司和单号后发货。
 - **店铺客服**：按店铺查看顾客会话、未读消息和历史记录并人工回复；同一用户在不同店铺有独立会话，消息每 5 秒同步。
 - **优惠券管理**：创建满减券或折扣券，设置门槛、有效期、领取上限和启用状态。已领取券的优惠规则固定，可新建不同规则的券。
@@ -120,6 +123,10 @@ python3 manage_admin.py --generate-store-admins
 - **评论与评价**：查看公共评论或购买评价，隐藏或恢复显示内容。
 - **用户管理**：查看账号、订单数和已支付金额；启用、停用普通用户。停用会立即撤销该用户的登录会话，管理员账号受保护。
 - **个人与系统设置**：商城页头“个人设置”对所有访客开放，提供外观、通知、地区格式和操作偏好；全站品牌与默认配置的后台编辑、保存仅限终端管理员。
+
+商品详情接口返回有序 `images`，每项包含 `image`、`alt` 和 `kind`（`gallery` 或 `detail`），列表接口仍仅返回主图。后台创建或更新商品可提交同名字段；更新时省略或传 `null` 保留已有相册，传空数组仅保留主图。相册与商品在同一事务保存，并受商品版本冲突校验保护。店铺管理员的上传图片只能用于本店，历史未登记图片继续兼容。
+
+上传图片的 `/media/<key>?size=thumb` 和 `?size=detail` 分别生成最长边 320、1280 像素的 WebP，默认 URL 或 `?size=original` 返回原图。派生图片生成或缓存失败时返回可读原图。离线核对全部演示商品主图运行 `.venv/bin/python scripts/check_product_images.py`，此检查已加入发布检查；未引用上传的预览与清理见 [商品上传图片清理](docs/resilience.md#商品上传图片清理)。
 
 后台与商城直接读写同一数据库。商品保存后，商城接口立即返回新信息；下架商品会从商城隐藏，且无法继续加入购物车或下单。不同标签页之间会通知刷新，页面切回前台或每 30 秒也会同步数据。
 
@@ -234,6 +241,7 @@ python -m uvicorn app.main:create_app --factory --reload --host 127.0.0.1 --port
 - 管理后台：经营统计、商品和图片管理、订单发货、用户启用停用，以及独立的管理员权限校验。
 - 库存：下单扣减库存，取消订单恢复库存。异步核心交易使用InnoDB事务、买家与订单行锁、按商品编号获取的商品锁；前后台取消、退款和发货也协调订单锁。SQLite使用 `BEGIN IMMEDIATE` 写事务。保留模块仍有共享事务守卫，商品与店铺写入还会更新共享目录版本行；这些瓶颈仍需真实MySQL压测评估，异步改造本身不能证明万人容量。
 - 幂等：下单传入 `idempotency_key`，同一请求重试返回原订单；新订单会保存请求指纹，同一键换地址、优惠券或店铺返回409。历史订单无指纹时保留兼容行为。每一笔新订单使用新的键；支付和取消也支持重复请求。
+- 结算时，商城页面将购物车所选店铺的 `groups[].cart_revision` 随 `store_id` 一起提交给 `POST /api/orders`。创建前若商品、数量、单价或运费变化，服务端返回 409，买家需重新打开购物车核对。该字段可选，省略时按当前购物车结算。已创建订单的幂等重试仍返回原订单。
 
 所有金额在数据库和 API 中使用**整数分**，页面展示为人民币元。每家店默认商品满 **199 元包邮**，不足时收取 **10 元运费**，可在店铺管理调整。订单保存商品名称、图片和价格快照，商品信息更新不会改变已有订单。
 
@@ -378,7 +386,9 @@ python scripts/test_javascript.py
 python scripts/test_javascript.py --browser
 ```
 
-默认执行 8 个纯 Node/VM 测试文件，包括名称含 `browser` 的两个登录脚本；它们使用模拟 DOM，不需要浏览器或 Playwright。`--browser` 另外执行 `test_photo_crop_browser.js`，通过 Python 驱动准备临时数据库、图片及本机 HTTP 服务，再用真实 Chrome/Chromium 的 CDP 检查桌面和移动视口。完整模式需要 Node.js 22+、`requirements-dev.txt` 及 Chrome/Chromium；缺少依赖会直接失败。可用 `CHROME_BIN` 指定浏览器路径。需要独立安装 Chromium 时执行 `python -m pip install -r requirements-browser.txt` 和 `python -m playwright install --with-deps chromium`，再把 `CHROME_BIN` 设置为 `python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()'` 的输出。Playwright 仅负责安装浏览器，现有用例直接使用 CDP。
+默认运行 11 个 Node/VM 测试文件，含两个使用模拟 DOM 的登录脚本。加 `--browser` 后，Python 驱动会准备临时数据库和本机 HTTP 服务，再运行两个真实 Chrome/Chromium 测试文件。图片裁剪覆盖桌面和移动视口。后台日志与审计测试完成后，同一隔离环境还会验证买家注册、加购、购物车修改后拦截旧结算请求、重新确认下单和退出清理。
+
+完整模式需要 Node.js 22+、`requirements-dev.txt` 及 Chrome/Chromium；缺少依赖会直接失败。可用 `CHROME_BIN` 指定浏览器路径。需要独立安装 Chromium 时执行 `python -m pip install -r requirements-browser.txt` 和 `python -m playwright install --with-deps chromium`，再把 `CHROME_BIN` 设置为 `python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()'` 的输出。Playwright 仅负责安装浏览器，现有用例直接使用 CDP。
 
 GitHub Actions 的 `.github/workflows/tests.yml` 分别执行完整 Python 回归和上述 `--browser` 入口，自动安装 Node、Python 依赖及 Chromium。浏览器只在隔离 CI 中设置 `CHROME_NO_SANDBOX=1`；本机默认保留 Chrome 沙箱。测试失败会使对应 CI 任务失败，真实浏览器用例不会在 CI 静默跳过。
 
@@ -569,7 +579,7 @@ FastAPI 商品浏览有独立并发预算，给交易请求保留数据库连接
 
 图片新上传先落可靠本地副本，MinIO 暂时失败时保留持久补传记录，FastAPI 后台周期重试；旧远端图片在成功读取后补本地缓存。未读过且仅存在远端的旧图不能凭空恢复，需备份或预热。多实例必须使用共享持久卷或其他跨实例可读的媒体副本，不能把单机磁盘当成异地备份。
 
-完整故障验收、MySQL 与媒体备份、隔离恢复演练、定时和应用进程守护配置见 [故障恢复操作说明](docs/resilience.md)。调度与异机目标需要按部署环境启用，仓库工具不会自动覆盖生产数据库或安装定时任务。
+使用 `check-latest` 离线核对最新备份的文件、年龄、可用空间和可选挂载副本，见 [最新备份离线巡检](docs/resilience.md#最新备份离线巡检)。完整故障验收、MySQL 与媒体备份、隔离恢复演练、定时和应用进程守护配置见 [故障恢复操作说明](docs/resilience.md)。调度与异机目标需要按部署环境启用，仓库工具不会自动覆盖生产数据库或安装定时任务。
 
 ## 配置与使用范围
 

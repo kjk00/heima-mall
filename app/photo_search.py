@@ -224,7 +224,7 @@ async def photo_search_status(request):
 
 
 async def _search_visual_photo(payload, request, connection):
-    from app.shops import product_data
+    from app.shops import product_data_many
 
     service = request.app.state.photo_search
     image_bytes = await service.prepare_visual_image(
@@ -251,14 +251,14 @@ async def _search_visual_photo(payload, request, connection):
         'SELECT * FROM products WHERE ' + ' AND '.join(filters), arguments)).fetchall()
     fresh = {row['id']: row for row in rows}
     matches = [fresh[product_id] for product_id in ids if product_id in fresh]
-    items = [await product_data(row, connection) for row in matches[:12]]
+    items = await product_data_many(matches[:12], connection)
     return {'mode': 'visual', 'keywords': [], 'items': items,
             'total': len(items), 'has_more': len(matches) > 12}
 
 
 async def search_photo(payload, request, connection):
     from app.admin import search_pattern
-    from app.shops import product_data
+    from app.shops import product_data_many
     service = request.app.state.photo_search
     if await asyncio.to_thread(lambda: service.mode) == 'visual':
         with service.reserve(service.client_host(request)):
@@ -282,15 +282,16 @@ async def search_photo(payload, request, connection):
                 tuple(candidates) + ((payload.category,) if payload.category else ())
                 + ((payload.store_id,) if payload.store_id is not None else ()))).fetchall()
             fresh = {row['id']: row for row in rows if row['is_active']}
-            items = []
+            matches = []
             for item_id in candidates:
                 if item_id not in fresh:
                     continue
-                if len(items) == 12:
+                if len(matches) == 12:
                     overflow = True
                     break
-                items.append(await product_data(fresh[item_id], connection))
-            if len(items) == 12:
+                matches.append(fresh[item_id])
+            if len(matches) == 12:
+                items = await product_data_many(matches, connection)
                 return {'mode': 'keywords', 'keywords': keywords, 'items': items, 'total': len(items),
                         'has_more': overflow}
         # Elasticsearch is an eventually consistent index. Query the live catalog
@@ -310,7 +311,5 @@ async def search_photo(payload, request, connection):
     rows = (await connection.execute(
         'SELECT * FROM products' + where + ' ORDER BY sales DESC,id ASC LIMIT 13', args)).fetchall()
     has_more = len(rows) > 12
-    items = []
-    for row in rows[:12]:
-        items.append(await product_data(row, connection))
+    items = await product_data_many(rows[:12], connection)
     return {'mode': 'keywords', 'keywords': keywords, 'items': items, 'total': len(items), 'has_more': has_more}

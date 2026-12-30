@@ -190,7 +190,10 @@ class MallApplication:
                 body = file.read_bytes()
                 mime = mimetypes.guess_type(file.name)[0] or 'application/octet-stream'
             elif path.startswith('/media/') and method in {'GET', 'HEAD'}:
-                body, mime = media_bytes(self.state.storage, path.removeprefix('/media/'))
+                sizes = parse_qs(environ.get('QUERY_STRING', ''), keep_blank_values=True).get('size', ['original'])
+                if len(sizes) != 1:
+                    raise MallError(422, '图片规格不正确')
+                body, mime = media_bytes(self.state.storage, path.removeprefix('/media/'), sizes[0])
             elif path == '/openapi.json' and method in {'GET', 'HEAD'}:
                 body = self.encode(openapi_document())
             else:

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from app import admin, features, mongodb, order_expiration
+from app import admin, features, logic, mongodb, order_expiration
 from app.async_contract import SyncConnectionAdapter, transaction
 from app.commerce import Commerce
 from app.database import Database
@@ -74,6 +74,10 @@ class _CommerceOptimizationContract:
                                   'addresses', 'tracking_events', 'audit_logs')}
 
     async def test_large_checkout_batches_preserve_other_carts_and_idempotent_replay(self):
+        cart = await logic.cart_data(self.connection, self.user['id'], store_id=2)
+        self.payload.cart_revision = cart['groups'][0]['cart_revision']
+        with self.database.connection() as connection:
+            connection.execute('UPDATE cart_items SET quantity=3 WHERE user_id=1 AND product_id=12')
         order = await Commerce().checkout(self.payload, self.user, self.connection)
         self.assertEqual(self.connection.locked, [self.identifiers])
         self.assertEqual([len(values) for _, values in self.connection.batches], [200, 5])
@@ -84,7 +88,7 @@ class _CommerceOptimizationContract:
         self.assertEqual(order['total'], order['subtotal'] + order['shipping_fee'] - 1000)
         with self.database.connection() as connection:
             self.assertEqual([tuple(row) for row in connection.execute(
-                'SELECT user_id,product_id,quantity FROM cart_items ORDER BY user_id')], [(1, 12, 1), (2, 1000, 1)])
+                'SELECT user_id,product_id,quantity FROM cart_items ORDER BY user_id')], [(1, 12, 3), (2, 1000, 1)])
             connection.execute("UPDATE products SET name='后续编辑',price=2000 WHERE id=1000")
         before = self.snapshot()
         replay = await Commerce().checkout(self.payload, self.user, self.connection)
@@ -93,6 +97,25 @@ class _CommerceOptimizationContract:
         self.assertEqual(replay['items'][0]['price'], 1000)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(len(self.connection.batches), 2)
+
+    async def test_cart_revision_rejects_swapped_quantities_at_equal_total_and_empty_store(self):
+        with self.database.connection() as connection:
+            connection.execute('UPDATE cart_items SET quantity=1 WHERE user_id=1 AND product_id=1204')
+        cart = await logic.cart_data(self.connection, 1, store_id=2)
+        self.payload.cart_revision = cart['groups'][0]['cart_revision']
+        with self.database.connection() as connection:
+            connection.execute('UPDATE cart_items SET quantity=3-quantity WHERE user_id=1 AND product_id IN (1000,1204)')
+        self.assertEqual((await logic.cart_data(self.connection, 1, store_id=2))['total'], cart['total'])
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                if empty:
+                    with self.database.connection() as connection:
+                        connection.execute('DELETE FROM cart_items WHERE user_id=1 AND product_id>=1000')
+                before = self.snapshot()
+                with self.assertRaises(MallError) as rejected:
+                    await Commerce().checkout(self.payload, self.user, self.connection)
+                self.assertEqual(rejected.exception.status_code, 409)
+                self.assertEqual(self.snapshot(), before)
 
     async def test_second_batch_failure_rolls_back_first_batch_stock_coupon_and_cart(self):
         with self.database.connection() as connection:
@@ -263,7 +286,10 @@ class MySQLCommerceContentionTests(unittest.IsolatedAsyncioTestCase):
             async def contend(identifiers):
                 await asyncio.to_thread(barrier.wait, 10)
                 return await original(reversed(list(identifiers)))
-            payload = CheckoutInput('测试', f'1390000000{side}', '真实MySQL独立测试库', f'contention-checkout-{side:04d}', store_id=2)
+            cart = await logic.cart_data(connection, side, store_id=2)
+            payload = CheckoutInput('测试', f'1390000000{side}', '真实MySQL独立测试库',
+                                    f'contention-checkout-{side:04d}', store_id=2,
+                                    cart_revision=cart['groups'][0]['cart_revision'])
             with patch.object(connection, 'lock_products', contend):
                 try:
                     result = await Commerce().checkout(payload, {'id': side}, connection)

@@ -101,6 +101,19 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 CREATE INDEX IF NOT EXISTS orders_user ON orders(user_id, created_at);
 CREATE INDEX IF NOT EXISTS orders_expiry ON orders(status, created_at);
+CREATE TABLE IF NOT EXISTS media_assets (
+    image TEXT PRIMARY KEY, store_id INTEGER REFERENCES stores(id),
+    uploaded_by INTEGER NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN ('ready','deleting','deleted'))
+);
+CREATE INDEX IF NOT EXISTS media_assets_gc ON media_assets(state,created_at);
+CREATE TABLE IF NOT EXISTS product_images (
+    id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id),
+    image TEXT NOT NULL, alt TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK(kind IN ('gallery','detail')), position INTEGER NOT NULL,
+    UNIQUE(product_id,kind,image)
+);
+CREATE INDEX IF NOT EXISTS product_images_order ON product_images(product_id,position,id);
 CREATE TABLE IF NOT EXISTS order_items (
     id INTEGER PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id),
     product_id INTEGER NOT NULL REFERENCES products(id),

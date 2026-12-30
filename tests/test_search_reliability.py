@@ -117,6 +117,76 @@ class AsyncOutboxReliabilityTests(_OutboxReliabilityContract, unittest.IsolatedA
         self.addAsyncCleanup(self.database.close)
 
 
+class SearchWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from app.resilience import RuntimeHealth
+
+        self.enterContext(patch.dict(os.environ, SYNC_ENV))
+        self.enterContext(fake_broker_modules())
+        self.database = SimpleNamespace(path=Path('worker-test.db'))
+        self.health = RuntimeHealth()
+        self.health.declare('search_sync')
+        self.health.declare('search_consumer')
+        self.broker = AsyncMock()
+        self.connect = AsyncMock(return_value=self.broker)
+        sys.modules['aio_pika'].connect_robust = self.connect
+        self.es = AsyncMock()
+        self.enterContext(patch('elasticsearch.AsyncElasticsearch', return_value=self.es))
+        self.enterContext(patch.object(search_sync._Reconciler, 'step', return_value=False))
+        self.enterContext(patch.object(search_sync, 'settings', return_value=(0.01, 300)))
+        self.relay = self.enterContext(patch.object(search_sync, 'relay_once', return_value=0))
+
+    async def test_unexpected_consumer_exit_reconnects_and_restores_health(self):
+        for failure in (None, RuntimeError('queue closed'), asyncio.CancelledError()):
+            with self.subTest(failure=failure):
+                self.connect.reset_mock()
+                self.broker.reset_mock()
+                self.es.reset_mock()
+                self.relay.reset_mock()
+                recovered = asyncio.Event()
+                states = []
+
+                async def consume(*args, **kwargs):
+                    if self.connect.await_count == 1:
+                        if failure is not None:
+                            raise failure
+                        return
+                    recovered.set()
+                    await asyncio.Event().wait()
+
+                async def reconnect(*args, **kwargs):
+                    if self.connect.await_count == 2:
+                        states.append(self.health.snapshot()['workers']['search_consumer']['status'])
+                    return self.broker
+
+                self.connect.side_effect = reconnect
+                with patch.object(search_sync, 'consumer_loop', consume):
+                    await asyncio.wait_for(search_sync.run_search_sync(
+                        self.database, should_stop=recovered.is_set, health=self.health), timeout=1)
+                self.assertEqual(states, ['degraded'])
+                self.assertEqual(self.health.snapshot()['workers']['search_consumer']['status'], 'ok')
+                self.assertEqual(self.relay.await_count, 2)
+                self.assertEqual(self.broker.close.await_count, 2)
+                self.assertEqual(self.es.close.await_count, 2)
+
+    async def test_parent_cancellation_closes_clients_without_reconnecting(self):
+        started = asyncio.Event()
+
+        async def consume(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(search_sync, 'consumer_loop', consume):
+            task = asyncio.create_task(search_sync.run_search_sync(self.database, health=self.health))
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        self.connect.assert_awaited_once()
+        self.broker.close.assert_awaited_once()
+        self.es.close.assert_awaited_once()
+
+
 class FakeIndexCluster:
     def __init__(self):
         self.indices = self
@@ -135,14 +205,19 @@ class FakeIndexCluster:
         self.existing.add(index)
         self.target = index
 
-    async def bulk(self, operations):
+    async def bulk(self, operations, *, require_alias):
+        if require_alias:
+            raise AssertionError('Full rebuild writes to a new concrete index')
         if self.bulk_error is not None:
             raise self.bulk_error
-        return {'errors': False}
+        items = [{'index': {'_id': str(action['index']['_id']), 'status': 201}}
+                 for action in operations[::2]]
+        return {'errors': False, 'items': items}
 
     async def refresh(self, index):
         if self.refresh_error is not None:
             raise self.refresh_error
+        return {'_shards': {'total': 1, 'successful': 1, 'failed': 0}}
 
     async def exists_alias(self, name):
         return bool(self.aliases)
@@ -272,6 +347,37 @@ class ReindexReliabilityTests(unittest.IsolatedAsyncioTestCase):
             await search_sync.full_reindex(None, self.es, 'fixture-alias')
         self.assertEqual(self.es.deleted, [self.es.target])
         self.assertEqual(self.es.swaps, 0)
+
+    async def test_incomplete_full_or_tail_bulk_never_publishes(self):
+        for batch in (1, 2):
+            es = FakeIndexCluster()
+            with self.subTest(batch=batch), patch.object(search_sync, 'BULK_BATCH', batch), \
+                    patch.object(es, 'bulk', return_value={'errors': False, 'items': []}):
+                with self.assertRaises(RuntimeError):
+                    await search_sync.full_reindex(None, es, 'fixture-alias')
+                self.assertEqual(es.deleted, [es.target])
+                self.assertEqual(es.swaps, 0)
+
+    async def test_partial_refresh_keeps_live_alias_and_allows_retry(self):
+        for shards in ({}, {'total': 1, 'successful': 0, 'failed': 1},
+                       {'total': 2, 'successful': 1, 'failed': 0},
+                       {'total': 0, 'successful': 0, 'failed': 0}):
+            with self.subTest(shards=shards):
+                es = FakeIndexCluster()
+                with patch.object(es, 'refresh', return_value={'_shards': shards}), self.assertRaises(RuntimeError):
+                    await search_sync.full_reindex(None, es, 'fixture-alias')
+                self.assertEqual(es.swaps, 0)
+                self.assertEqual(es.aliases, {'fixture-old-a', 'fixture-old-b'})
+                self.assertEqual(es.deleted, [es.target])
+                retry = await search_sync.full_reindex(None, es, 'fixture-alias')
+                self.assertEqual(es.existing, {retry})
+
+    async def test_partial_alias_update_preserves_all_indices_for_inspection(self):
+        with patch.object(self.es, 'update_aliases', return_value={'acknowledged': True, 'errors': True}):
+            with self.assertRaises(RuntimeError):
+                await search_sync.full_reindex(None, self.es, 'fixture-alias')
+        self.assertEqual(self.es.existing, {'fixture-old-a', 'fixture-old-b', self.es.target})
+        self.assertEqual(self.es.deleted, [])
 
     async def test_swap_timeout_or_cancellation_after_server_applied_never_deletes_target(self):
         for error in (TimeoutError(), asyncio.CancelledError()):

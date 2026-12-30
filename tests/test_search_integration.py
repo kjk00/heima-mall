@@ -129,6 +129,30 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
         result = await self.search(q=keyword)
         return result is not None and product_id not in result['ids']
 
+    def test_worker_resubscribes_after_consumer_returns_and_indexes_later_products(self):
+        async def scenario():
+            from app import search_sync
+
+            consumer_loop = search_sync.consumer_loop
+            subscriptions = []
+            restarted = asyncio.Event()
+
+            async def exit_first_subscription(queue, *args, **kwargs):
+                subscriptions.append(queue)
+                if len(subscriptions) == 1:
+                    return
+                restarted.set()
+                await consumer_loop(queue, *args, **kwargs)
+
+            with patch.object(search_sync, 'consumer_loop', exit_first_subscription):
+                await self.start_worker()
+                await asyncio.wait_for(restarted.wait(), timeout=10)
+                await self.insert(9001, '恢复订阅商品')
+                await wait_for(lambda: self.has_hit('恢复订阅商品', 9001))
+            self.assertEqual(len(subscriptions), 2)
+            self.assertIsNot(subscriptions[0], subscriptions[1])
+        self.runner.run(scenario())
+
     def test_worker_isolates_malformed_message_then_indexes_next_product(self):
         async def scenario():
             import aio_pika
@@ -189,6 +213,58 @@ class SearchPipelineIntegrationTests(unittest.TestCase):
                     self.assertFalse(await search_sync.reconcile_once(self.database, es, self.alias))
                 self.assertTrue(await self.has_hit('对账新商品', 9002))
                 self.assertTrue(await self.gone('对账旧商品', 9001))
+            finally:
+                await es.close()
+        self.runner.run(scenario())
+
+    def test_incremental_write_keeps_missing_alias_available_for_rebuild(self):
+        async def scenario():
+            from types import SimpleNamespace
+            from elasticsearch import AsyncElasticsearch
+            from app import search_sync
+
+            await self.database.initialize()
+            await self.insert(9001, '别名恢复商品')
+            # Keep even an auto-created concrete index within the fixture cleanup prefix.
+            alias = self.alias + '-missing'
+            message = SimpleNamespace(body=b'{"product_ids":[9001]}')
+            es = AsyncElasticsearch(ES_URL, request_timeout=10)
+            try:
+                with self.assertRaises(RuntimeError):
+                    await search_sync.consume_once(message, self.database, es, alias)
+                self.assertFalse(await es.indices.exists(index=alias))
+                self.assertTrue(await search_sync.reconcile_once(self.database, es, alias))
+                async with self.database.connection() as connection:
+                    await connection.execute("UPDATE products SET name='恢复后重放',version=version+1 WHERE id=9001")
+                await search_sync.consume_once(message, self.database, es, alias)
+                await es.indices.refresh(index=alias)
+                result = await es.search(index=alias, query={'term': {'id': 9001}})
+                hit, = result['hits']['hits']
+                self.assertEqual(hit['_source']['name'], '恢复后重放')
+                self.assertTrue(await es.indices.exists_alias(name=alias))
+            finally:
+                await es.close()
+        self.runner.run(scenario())
+
+    def test_mixed_write_replay_accepts_already_deleted_product(self):
+        async def scenario():
+            from elasticsearch import AsyncElasticsearch
+            from app.search_sync import bulk_apply, fetch_documents, full_reindex
+
+            await self.database.initialize()
+            await self.insert(9001, '重复删除商品')
+            es = AsyncElasticsearch(ES_URL, request_timeout=10)
+            try:
+                await full_reindex(self.database, es, self.alias)
+                await self.insert(9002, '重放写入商品')
+                async with self.database.connection() as connection:
+                    await connection.execute('DELETE FROM products WHERE id=9001')
+                    documents, deletes = await fetch_documents(connection, [9001, 9002])
+                for _ in range(2):
+                    await bulk_apply(es, self.alias, documents, deletes)
+                await es.indices.refresh(index=self.alias)
+                self.assertTrue(await self.gone('重复删除商品', 9001))
+                self.assertTrue(await self.has_hit('重放写入商品', 9002))
             finally:
                 await es.close()
         self.runner.run(scenario())

@@ -9,6 +9,8 @@ from dataclasses import asdict, field
 
 def checkout_fingerprint(payload, store_id):
     values = asdict(payload)
+    # The cart precondition applies only to creation. Preserve historical request hashes on replay.
+    values.pop('cart_revision', None)
     values['store_id'] = store_id
     return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
@@ -156,6 +158,7 @@ class CheckoutInput:
     address_id: int | None = None
     save_address: bool = False
     store_id: int | None = None
+    cart_revision: str | None = None
     __pydantic_config__ = {'extra': 'forbid'}
 
     def __post_init__(self):
@@ -166,6 +169,8 @@ class CheckoutInput:
         for name in ('coupon_id','address_id','store_id'):
             if getattr(self,name) is not None: number(getattr(self,name), name, 1, 2**63-1)
         self.save_address = boolean(self.save_address, '保存地址')
+        if self.cart_revision is not None:
+            self.cart_revision = text(self.cart_revision, '购物车版本', 64, 64, r'[0-9a-f]+', strip=False)
 
 
 @dataclass
@@ -390,6 +395,7 @@ class AdminProductInput:
     params: list = field(default_factory=list)
     is_active: bool = True
     store_id: int | None = None
+    images: list | None = None
     __pydantic_config__ = {'extra': 'forbid'}
 
     def __post_init__(self):
@@ -399,7 +405,10 @@ class AdminProductInput:
         self.price = number(self.price, '售价（分）', 1, 1_000_000_000)
         self.original_price = number(self.original_price, '划线价（分）', self.price, 1_000_000_000)
         self.stock = number(self.stock, '库存', 0, 1_000_000)
-        self.image = text(self.image, '商品图片', 1, 100, r'(?:[a-z0-9_-]+|/media/[a-f0-9]{64}\.(?:png|jpg|webp))')
+        from app.product_images import IMAGE_PATTERN, normalize_images
+        self.image = text(self.image, '商品图片', 1, 100, IMAGE_PATTERN)
+        if self.images is not None:
+            self.images = normalize_images(self.images, self.image)
         self.badge = text(self.badge, '标签', 0, 20)
         self.color = text(self.color, '背景色', 7, 7, r'#[a-fA-F0-9]{6}')
         self.description = text(self.description, '商品详情', 1, 2000)

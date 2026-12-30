@@ -4,13 +4,16 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="黑马商城，让好物走进日常。精选数码、家居、服饰和生活好物。">
-  <meta name="theme-color" content="#5e43d6">
+  <meta name="theme-color" content="#f8f7f4">
   <title>黑马商城 · 好物，恰好适合你</title>
   <link rel="icon" href="/static/images/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/features.css"><link rel="stylesheet" href="/static/personal_preferences.css"><script src="/static/personal_preferences.js" defer></script><script src="/static/request.js" defer></script><script src="/static/checkout_intent.js" defer></script><script src="/static/app.js" defer></script><script src="/static/pages.js" defer></script><script src="/static/account_features.js" defer></script><script src="/static/search.js" defer></script><script src="/static/photo-search.js" defer></script>
+  <link rel="stylesheet" href="/static/design-system.css">
+  <link rel="stylesheet" href="/static/storefront.css">
 </head>
-<body>
+<body class="storefront-ui">
+  <a class="skip-link" href="#storefront-main">跳到主要内容</a>
   <div class="announcement"><span data-system-announcement>给日常多一点灵感</span><span class="announcement-offer">各店满额包邮 <span aria-hidden="true">↗</span></span><span class="announcement-right" data-i18n="tagline">精选好物 · 认真生活</span><span class="announcement-language" aria-label="界面语言"><span id="language-indicator">中文</span></span></div>
   <header class="header">
     <div class="container header-main">
@@ -41,16 +44,16 @@
     </form>
     <div class="page-settings-actions"><button id="page-settings-retry" type="button" class="button outline" hidden>重新加载</button><a id="page-settings-admin-link" href="/admin#settings" class="button primary" target="_blank" rel="noopener" hidden>修改全站设置 ↗</a></div>
   </dialog>
-  <main>
+  <main id="storefront-main" tabindex="-1">
     <section id="product-page" class="container product-page" hidden aria-label="商品详情"><div class="page-breadcrumb"><button data-page-action="browse">返回商品列表</button><span>/</span><span>商品详情</span></div><div id="product-detail" aria-live="polite"></div></section>
     <section class="container hero" aria-labelledby="hero-title">
-      <div class="hero-copy"><div class="eyebrow"><span></span> THE EVERYDAY COLLECTION</div><h1 id="hero-title">好物，<br>恰好适合你<span>。</span></h1><p>不必追赶生活，找到自己的节奏。<br>从一件喜欢的好物，开启更好的日常。</p><button id="explore-button" class="button dark">探索精选好物 <span data-icon="arrow-right"></span></button><div class="hero-footnote"><span class="mini-dot"></span> 为你的日常，认真挑选</div></div>
-      <div class="hero-art"><div class="hero-orbit orbit-one"></div><div class="hero-orbit orbit-two"></div><span class="hero-star star-one">✦</span><span class="hero-star star-two">✳</span><span class="hero-art-label">GOOD THINGS.<br>EVERY DAY.</span><img src="/static/images/headphones.svg" alt="紫灰色 AirSound Pro 头戴式耳机" class="hero-product"><div class="hero-product-note"><span class="note-dot"></span><div><span id="hero-product-name">AirSound Pro</span><small id="hero-product-subtitle">沉浸好声音，自在每一天</small></div><button id="hero-detail" aria-label="查看 AirSound Pro 耳机"><span data-icon="arrow-up-right"></span></button></div><div class="hero-pagination"><span class="current"></span><span></span><span></span></div></div>
+      <div class="hero-copy"><div class="eyebrow"><span></span> THE EVERYDAY EDIT / 日常精选</div><h1 id="hero-title">好物，<br>恰好适合你<span>。</span></h1><p>不必追赶生活，找到自己的节奏。<br>从一件喜欢的好物，开启更好的日常。</p><button id="explore-button" class="button dark">探索精选好物 <span data-icon="arrow-right"></span></button><div class="hero-footnote"><span class="mini-dot"></span> 为你的日常，认真挑选</div><span class="hero-edition" aria-hidden="true">LESS, BUT BETTER.</span></div>
+      <div class="hero-art"><div class="hero-orbit orbit-one"></div><div class="hero-orbit orbit-two"></div><span class="hero-star star-one" aria-hidden="true">✦</span><span class="hero-star star-two" aria-hidden="true">✳</span><span class="hero-art-label">OBJECTS FOR<br>A BETTER EVERYDAY.</span><span class="hero-art-index" aria-hidden="true">精选 / SELECTED</span><img src="/static/images/headphones.svg" alt="紫灰色 AirSound Pro 头戴式耳机" class="hero-product" width="480" height="480" fetchpriority="high"><div class="hero-product-note"><span class="note-dot"></span><div><span id="hero-product-name">AirSound Pro</span><small id="hero-product-subtitle">沉浸好声音，自在每一天</small></div><button id="hero-detail" aria-label="查看 AirSound Pro 耳机"><span data-icon="arrow-up-right"></span></button></div><div class="hero-pagination"><span class="current"></span><span></span><span></span></div></div>
     </section>
     <section class="container benefits" aria-label="服务说明"><div><span data-icon="shield"></span><span>精选品质<small>认真挑选，安心入手</small></span></div><div><span data-icon="truck"></span><span>满额包邮<small>配送规则详见店铺</small></span></div><div><span data-icon="package"></span><span>丰富品类<small>一站找到生活所需</small></span></div><div><span data-icon="heart"></span><span>用心服务<small>让每次选购都更舒心</small></span></div></section>
     <section class="container catalog" id="catalog" aria-labelledby="catalog-title">
       <div id="storefront-store-banner" class="storefront-store-banner" hidden aria-live="polite"></div>
-      <div class="section-heading"><div><div class="eyebrow small">CURATED FOR YOU</div><h2 id="catalog-title">发现你的心头好<span>每天都有新的喜欢</span></h2></div><span class="catalog-number" id="product-total">正在加载精选好物…</span></div>
+      <div class="section-heading"><div><div class="eyebrow small">THE GOOD FINDS / 好物清单</div><h2 id="catalog-title">发现你的心头好<span>每天都有新的喜欢</span></h2></div><span class="catalog-number" id="product-total">正在加载精选好物…</span></div>
       <div class="catalog-toolbar"><div id="category-tabs" class="category-tabs" aria-label="商品分类"><button class="category active" data-category="">全部好物</button></div><label class="sort-control">店铺 <select id="store-filter" aria-label="按店铺筛选商品"><option value="">全部店铺</option></select></label><label class="sort-control">排序 <select id="sort-select" aria-label="商品排序"><option value="recommended">综合推荐</option><option value="newest">新品优先</option><option value="popular">人气优先</option><option value="price_asc">价格从低到高</option><option value="price_desc">价格从高到低</option></select></label></div>
       <div id="search-summary" class="search-summary" hidden></div>
       <div id="store-search-results" class="store-search-results" hidden aria-live="polite"></div><div id="product-grid" class="product-grid" aria-live="polite"><div class="loading-state">正在为你准备好物…</div></div>

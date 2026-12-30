@@ -147,11 +147,19 @@ class FakeES:
     def __init__(self, errors=False):
         self.operations, self.errors = [], errors
 
-    async def bulk(self, operations):
+    async def bulk(self, operations, *, require_alias):
+        self.require_alias = require_alias
         self.operations.append(operations)
         if self.errors:
             return {'errors': True, 'items': [{'index': {'error': {'type': 'mapper_parsing_exception'}}}]}
-        return {'errors': False, 'items': []}
+        items = []
+        for operation in operations:
+            if 'index' in operation:
+                items.append({'index': {'_id': str(operation['index']['_id']), 'status': 201}})
+            elif 'delete' in operation:
+                items.append({'delete': {'_id': str(operation['delete']['_id']), 'status': 404,
+                                         'result': 'not_found'}})
+        return {'errors': False, 'items': items}
 
 
 class FakeDeliveryMode:
@@ -279,10 +287,37 @@ class RelayAndConsumerTests(unittest.TestCase):
         es = FakeES()
         message = type('Message', (), {'body': json.dumps({'product_ids': [9001, 9999]}).encode()})()
         run(search_sync.consume_once(message, self.database, es, 'alias-test'))
+        self.assertTrue(es.require_alias)
         actions = es.operations[0]
         self.assertEqual(actions[0], {'index': {'_index': 'alias-test', '_id': 9001}})
         self.assertEqual(actions[1]['name'], '甲')
         self.assertEqual(actions[2], {'delete': {'_index': 'alias-test', '_id': 9999}})
+
+    def test_consumer_requeues_incomplete_or_mismatched_writes_and_accepts_replay(self):
+        with self.database.database.connection() as connection:
+            insert_product(connection, 9001, '甲')
+        indexed = {'index': {'_id': '9001', 'status': 200}}
+        missing = {'delete': {'_id': '9999', 'status': 404, 'result': 'not_found'}}
+        success = {'errors': False, 'items': [indexed, missing]}
+        failures = [
+            {}, {'items': [indexed, missing]}, {'errors': False},
+            {'errors': False, 'items': [indexed]},
+            {'errors': False, 'items': [missing, indexed]},
+            {'errors': False, 'items': [indexed, {'delete': {'_id': '9998', 'status': 200}}]},
+            {'errors': False, 'items': [indexed, {'delete': {'_id': '9999', 'status': 404}}]},
+            {'errors': False, 'items': [{'index': {'_id': '9001', 'status': 429}}, missing]},
+            {'errors': False, 'items': [{'index': {'_id': '9001', 'status': 200, 'error': {}}}, missing]},
+        ]
+        for response in failures:
+            with self.subTest(response=response), patch('asyncio.sleep'):
+                original = incoming_message(b'{"product_ids":[9001,9999]}')
+                replay = incoming_message(original.body)
+                es = types.SimpleNamespace(bulk=AsyncMock(side_effect=[response, success]))
+                run(search_sync.consumer_loop(FakeQueue(original, replay), self.database, es, 'alias-test'))
+                original.nack.assert_awaited_once_with(requeue=True)
+                original.ack.assert_not_awaited()
+                replay.ack.assert_awaited_once_with()
+                replay.nack.assert_not_awaited()
 
     def test_consumer_loop_acks_success_and_nacks_failure(self):
         good = incoming_message(b'{"product_ids":[9001]}')
@@ -302,11 +337,11 @@ class RelayAndConsumerTests(unittest.TestCase):
         message = incoming_message(b'{"product_ids":[9001]}')
         channel = FakeChannel()
 
-        async def write_while_locked(operations):
+        async def write_while_locked(operations, *, require_alias):
             message.ack.assert_not_awaited()
             with self.assertRaises(search_sync.ReindexInProgress):
                 await search_sync.full_reindex(None, None, 'alias-test')
-            return {'errors': False}
+            return await FakeES().bulk(operations, require_alias=require_alias)
 
         es = types.SimpleNamespace(bulk=AsyncMock(side_effect=write_while_locked))
 
@@ -659,6 +694,9 @@ class ReconcileTests(unittest.TestCase):
         pika = types.SimpleNamespace(connect_robust=AsyncMock(return_value=broker))
         clock = types.SimpleNamespace(monotonic=lambda: len(history) * 0.5)
 
+        async def idle_consumer(*args, **kwargs):
+            await asyncio.Event().wait()
+
         async def tick(delay):
             with search_sync.reindex_lock(alias):
                 history.append((delay, len(es.pages), reindex.await_count))
@@ -673,7 +711,7 @@ class ReconcileTests(unittest.TestCase):
             patch('asyncio.sleep', tick),
             patch.object(search_sync, 'settings', return_value=(0.5, 300)),
             patch.object(search_sync, 'time', clock),
-            patch.object(search_sync, 'consumer_loop'),
+            patch.object(search_sync, 'consumer_loop', idle_consumer),
             patch.object(search_sync, '_reindex_locked') as reindex,
             patch.object(search_sync, 'relay_once', wraps=search_sync.relay_once) as relay,
         ):

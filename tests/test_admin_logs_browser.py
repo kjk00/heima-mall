@@ -1,4 +1,4 @@
-"""Opt-in real Chromium checks for admin logs/audit UX on an isolated SQLite app.
+"""Opt-in real Chromium checks for admin logs/audit and buyer checkout on an isolated SQLite app.
 
 Run ADMIN_BROWSER_TESTS=1 .venv/bin/python -m pytest tests/test_admin_logs_browser.py -q
 """
@@ -35,7 +35,7 @@ def chrome_executable():
 
 @unittest.skipUnless(os.getenv('ADMIN_BROWSER_TESTS') == '1', 'Set ADMIN_BROWSER_TESTS=1 for real Chrome')
 class AdminLogsRealBrowserTests(unittest.TestCase):
-    def test_logs_and_audit_filter_pagination_permission_and_recovery(self):
+    def test_logs_audit_permission_recovery_and_buyer_checkout(self):
         chrome, node = chrome_executable(), shutil.which('node')
         if not chrome or not node:
             self.skipTest('Chrome and Node.js are required')
@@ -43,6 +43,9 @@ class AdminLogsRealBrowserTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix='heima-admin-browser-') as directory:
             directory = Path(directory)
+            from PIL import Image
+            Image.new('RGB', (1600, 900), (45, 90, 150)).save(directory / 'gallery-a.png')
+            Image.new('RGB', (900, 1600), (140, 90, 45)).save(directory / 'gallery-b.png')
             db_path = directory / 'mall.db'
             application = create_app(db_path)
             config = uvicorn.Config(application, host='127.0.0.1', port=0, log_level='warning', access_log=False)
@@ -62,6 +65,7 @@ class AdminLogsRealBrowserTests(unittest.TestCase):
 
                 with sqlite3.connect(db_path) as connection:
                     store_id = connection.execute('SELECT id FROM stores ORDER BY id LIMIT 1').fetchone()[0]
+                    stock = connection.execute('SELECT stock FROM products WHERE id=6').fetchone()[0]
                     connection.execute(
                         'INSERT INTO users(phone,name,password_hash,role,store_id,is_super_admin,is_active) '
                         "VALUES (?,?,?,'admin',NULL,1,1)",
@@ -99,6 +103,10 @@ class AdminLogsRealBrowserTests(unittest.TestCase):
                 self.assertEqual(output['logs_and_audit_flows'], 5)
                 self.assertEqual(output['csp_violations'], 0)
                 self.assertEqual(output['script_errors'], 0)
+                with sqlite3.connect(db_path) as connection:
+                    self.assertEqual(connection.execute('SELECT product_id,quantity FROM order_items').fetchall(), [(6, 2)])
+                    self.assertEqual(connection.execute('SELECT stock FROM products WHERE id=6').fetchone()[0], stock - 2)
+                    self.assertEqual(connection.execute('SELECT COUNT(*) FROM cart_items').fetchone()[0], 0)
             finally:
                 server.should_exit = True
                 thread.join(timeout=15)

@@ -14,7 +14,7 @@ function functionSource(name) {
 function harness(fetch) {
   const elements = new Map();
   const element = key => {
-    if (!elements.has(key)) elements.set(key, {value: '', textContent: '', disabled: false, hidden: false, required: false, focus() {}, classList: {toggle() {}}});
+    if (!elements.has(key)) elements.set(key, {value: '', textContent: '', disabled: false, hidden: false, required: false, focus() {}, reset() {}, classList: {toggle() {}}});
     return elements.get(key);
   };
   const context = vm.createContext({
@@ -27,7 +27,7 @@ function harness(fetch) {
   });
   vm.runInContext(source.match(/^const language = .*;$/m)[0] + '\n' + functionSource('updateAuthLanguageUI'), context);
   vm.runInContext(fs.readFileSync('app/static/request.js','utf8'), context);
-  vm.runInContext('let authRefreshPromise = null;\n' + functionSource('api'), context);
+  vm.runInContext('let authRefreshPromise = null;\n' + functionSource('resetBuyer') + '\n' + functionSource('api'), context);
   return {context, element};
 }
 
@@ -122,11 +122,12 @@ async function testSmsSendCountdownLoginAndUnavailableFallback() {
   context.FormData = class { constructor(form) { return form.values; } };
   let reset = false;
   context.event = {preventDefault() {}, target: {values: [['phone', '13900000001'], ['sms_code', '123456'], ['name', '']], reset() { reset = true; }}};
-  vm.runInContext(functionSource('submitAuth'), context);
+  vm.runInContext('let buyerSession = {read: 0};\n' + functionSource('refreshCart') + '\n' + functionSource('submitAuth'), context);
   await vm.runInContext('submitAuth(event)', context);
   const login = calls.find(call => call.path === '/auth/sms/login');
   assert.deepEqual(JSON.parse(login.options.body), {phone: '13900000001', code: '123456'});
   assert.equal(context.state.user.name, '短信用户');
+  assert.equal(calls.at(-1).path, '/cart');
   assert.equal(reset, true);
 
   context.api = async () => { throw new Error('offline'); };

@@ -26,10 +26,12 @@ function checkout(storage=memoryStorage(),webLocks=locks()) {
   const e = environment('/',storage);e.ctx.navigator={locks:webLocks};e.storage=storage;e.posts=[];
   e.payload={recipient:'小明',phone:'13800138000',address:'上海市测试路123号'};
   e.ctx.FormData=class { constructor(){return Object.entries(e.payload);} };
-  e.element('#checkout-form').querySelector=() => e.element('#checkout-form [type=submit]');
+  e.element('#checkout-form').querySelector = selector => e.element('#checkout-form ' + selector);
   e.state.user={id:7,name:'小明',phone:'13800138000'};e.run('updateAccount()');e.state.checkoutStoreId=2;
   const item={...product(),quantity:1,is_active:true,store_active:true};
   e.state.cart={items:[item],groups:[{items:[item],store_id:2,store_name:'测试店',store_active:true,count:1,subtotal:9900,shipping_fee:1000,total:10900}],count:1,subtotal:9900,shipping_fee:1000,total:10900};
+  e.state.cart.groups[0].cart_revision = 'a'.repeat(64);
+  e.state.checkoutRevision = e.state.cart.groups[0].cart_revision;
   e.window.mallFeatures.checkoutPayload=() => ({store_id:2,address_id:null,coupon_id:null,save_address:false});
   e.window.mallFeatures.orderExtras=()=>'';
   const base=e.respond;
@@ -153,6 +155,47 @@ test('recovered orders show their current status and preserve later additions if
     assert.equal(e.element('#orders-list').innerHTML.includes('data-action="pay-order"'), status === 'pending');
   }
 });
+test('late recovery cart response cannot undo a newer addition', async () => {
+  const e = checkout();
+  await e.submit();
+  const waiting = deferred();
+  const base = e.respond;
+  const added = {...product(9), quantity: 1};
+  const current = {...e.state.cart, items: [added], groups: [{...e.state.cart.groups[0], items: [added]}]};
+  e.respond = async (url, options = {}) => {
+    if (url.includes('by-idempotency')) return response(order());
+    if (url === '/api/cart') return options.method === 'POST' ? response(current) : waiting.promise;
+    return base(url, options);
+  };
+  await e.run('recoverPendingCheckout()');
+  await e.run('addToCart(9)');
+  waiting.resolve(response({items: [], groups: [], count: 0}));
+  await tick();
+  assert.equal(e.state.cart.items[0].id, 9);
+  assert.equal(e.state.cart.groups[0].items[0].id, 9);
+});
+test('fresh checkout removes only the submitted store when cart refresh fails', async () => {
+  const e = checkout();
+  const item = {...product(3, 3), quantity: 2};
+  const group = {...e.state.cart.groups[0], store_id: 3, items: [item], count: 2,
+    subtotal: 19800, shipping_fee: 1000, total: 20800};
+  e.state.cart.groups.push(group);
+  e.state.cart.items.push(item);
+  const base = e.respond;
+  e.respond = async (url, options = {}) => {
+    if (url === '/api/orders' && options.method === 'POST') return response(order());
+    if (url === '/api/cart') throw new Error('offline');
+    return base(url, options);
+  };
+  await e.submit();
+  await tick();
+  assert.equal(e.state.cart.groups.length, 1);
+  assert.equal(e.state.cart.groups[0].store_id, 3);
+  assert.equal(e.state.cart.items[0].id, 3);
+  assert.equal(e.state.cart.count, 2);
+  assert.equal(e.state.cart.total, 20800);
+  assert.match(e.element('#toast').textContent, /订单已创建.*待支付.*购物车刷新失败/);
+});
 test('expired checkout POST retry clears the intent without inviting payment or clearing the cart',async()=>{
   const e = checkout();
   await e.submit();
@@ -223,15 +266,498 @@ test('product search failure does not erase successful store search',async()=>{
 test('stalled store search does not delay rendering products',async()=>{
   const e=environment(),waiting=deferred(),base=e.respond;e.state.q='测试';e.respond=(url,options)=>url.startsWith('/api/stores?')?waiting.promise:base(url,options);await e.run('loadProducts()');assert.match(e.element('#product-grid').innerHTML,/product-card/);waiting.resolve(response([]));await tick();
 });
+test('opening the cart cannot overwrite a completed addition with an older read', async () => {
+  const e = checkout(), waiting = deferred();
+  const added = {...product(9), quantity: 1};
+  const updated = {...e.state.cart, items: [added], groups: [{...e.state.cart.groups[0], items: [added]}]};
+  e.respond = async (url, options) => options.method === 'POST' ? response(updated) : waiting.promise;
+  const opening = e.run('openCart()');
+  await e.run('addToCart(9)');
+  waiting.resolve(response({items: [], count: 0, groups: []}));
+  await opening;
+  assert.equal(e.state.cart.items[0]?.id, 9);
+  assert.equal(e.element('#cart-dialog').open, true);
+});
+test('old cart reads and writes cannot change the next account or reopen dialogs', async () => {
+  for (const [action, status] of [['openCart()', 200], ['addToCart(1)', 200], ['addToCart(1)', 401],
+      ["handleAction({dataset:{action:'quantity', id:1, quantity:2}})", 200],
+      ["handleAction({dataset:{action:'remove', id:1}})", 200]]) {
+    const e = checkout(), waiting = deferred();
+    const original = e.state.cart;
+    e.respond = () => waiting.promise;
+    const pending = e.run(action);
+    e.state.user = {id: 8, name: '另一位顾客'};
+    e.state.cart = {items: [], count: 0, groups: []};
+    e.run('updateAccount()');
+    waiting.resolve(response(status === 200 ? original : {detail: '登录失效'}, status));
+    await pending;
+    assert.equal(e.state.user?.id, 8, action);
+    assert.equal(e.state.cart.count, 0, action);
+    assert.equal(e.element('#cart-dialog').open, false);
+    assert.equal(e.element('#auth-dialog').open, false);
+    assert.doesNotMatch(e.element('#toast').textContent, /已加入购物车/);
+  }
+});
+test('cart writes wait for the prior mutation even when it fails', async () => {
+  const e = checkout(), waiting = deferred();
+  const calls = [];
+  e.respond = async (url, options) => {
+    calls.push(options.method);
+    if (options.method === 'PATCH') return waiting.promise;
+    return response({items: [], count: 0, groups: []});
+  };
+  const changing = e.run("handleAction({dataset:{action:'quantity', id:1, quantity:2}})");
+  const removing = e.run("handleAction({dataset:{action:'remove', id:1}})");
+  await tick();
+  assert.deepEqual(calls, ['PATCH']);
+  waiting.resolve(response({detail: '库存不足'}, 409));
+  await assert.rejects(changing, /库存不足/);
+  await removing;
+  assert.deepEqual(calls, ['PATCH', 'DELETE']);
+  assert.equal(e.state.cart.count, 0);
+});
+test('queued changes are discarded after logout even when the same buyer signs back in', async () => {
+  const e = checkout(), waiting = deferred();
+  const buyer = e.state.user;
+  e.respond = () => waiting.promise;
+  const first = e.run('addToCart(9)');
+  const second = e.run("handleAction({dataset:{action:'remove', id:1}})");
+  e.state.user = null;
+  e.run('updateAccount()');
+  e.state.user = buyer;
+  e.run('updateAccount()');
+  waiting.resolve(response({items: [], count: 0, groups: []}));
+  await Promise.all([first, second]);
+  assert.deepEqual(e.requests, ['/api/cart']);
+  assert.equal(e.state.cart.count, 1);
+});
+test('cross-tab account change clears the old cart even when the new cart is offline', async () => {
+  const e = checkout(), base = e.respond;
+  e.window.mallFeatures.sync = async () => {};
+  e.element('#orders-list').innerHTML = 'OLD-ORDER';
+  e.respond = async (url, options) => {
+    if (url === '/api/auth/me') return response({id: 8, name: '新用户'});
+    if (url === '/api/cart') throw new Error('offline');
+    return base(url, options);
+  };
+  await e.run('syncStorefront()');
+  assert.equal(e.state.user.id, 8);
+  assert.equal(e.state.cart.count, 0);
+  assert.equal(e.element('#cart-count').textContent, 0);
+  assert.equal(e.element('#orders-list').innerHTML, '');
+});
+test('a late order list cannot reopen after logout or a new login by the same buyer', async () => {
+  for (const signBackIn of [false, true]) {
+    const e = checkout(), waiting = deferred(), buyer = e.state.user;
+    e.respond = url => url === '/api/auth/logout' ? response({}) : waiting.promise;
+    const opening = e.fire('#my-orders', 'click');
+    await e.fire('#logout-button', 'click');
+    if (signBackIn) {
+      e.state.user = {...buyer};
+      e.run('updateAccount()');
+    }
+    waiting.resolve(response({items: [order()], total: 1, page_size: 12}));
+    await opening;
+    assert.equal(e.element('#orders-dialog').open, false);
+    assert.equal(e.element('#orders-list').innerHTML, '');
+  }
+});
+test('logout and expiry clear the order page and checkout fields', async () => {
+  for (const status of [200, 401]) {
+    const e = checkout();
+    e.element('#orders-list').innerHTML = 'OLD-ORDER';
+    e.element('#orders-pagination').innerHTML = '2 / 3';
+    e.state.ordersPage = 2;
+    e.element('#checkout-form').reset = () => { e.payload.address = ''; };
+    e.respond = () => response({}, status);
+    if (status === 200) await e.fire('#logout-button', 'click');
+    else await assert.rejects(e.run('loadOrders()'));
+    assert.equal(e.element('#orders-list').innerHTML, '');
+    assert.equal(e.element('#orders-pagination').innerHTML, '');
+    assert.equal(e.state.ordersPage, 1);
+    assert.equal(e.payload.address, '');
+    assert.equal(e.state.checkoutStoreId, null);
+  }
+});
+test('late order actions cannot show success or refresh the next buyer’s orders', async () => {
+  for (const action of ['pay-order', 'cancel-order', 'receive-order']) {
+    const e = checkout(), waiting = deferred(), base = e.respond;
+    e.respond = (url, options) => options.method === 'POST' ? waiting.promise : base(url, options);
+    const pending = e.ctx.handleAction({dataset: {action, order: 'ORDER-1'}});
+    e.state.user = {id: 8};
+    e.run('updateAccount()');
+    waiting.resolve(response(order()));
+    await pending;
+    assert.equal(e.requests.length, 1);
+    assert.equal(e.element('#toast').textContent, '');
+  }
+});
+function checkoutWithFeatures() {
+  const e = checkout();
+  const listen = e.ctx.document.addEventListener;
+  e.ctx.document.addEventListener = (type, listener) => {
+    if (type === 'submit') {
+      e.submitFeature = id => listener({target: e.element('#' + id), preventDefault() {}});
+      e.submitRefund = () => e.submitFeature('refund-form');
+    }
+    listen(type, listener);
+  };
+  for (const id of ['refund-form', 'settings-form', 'password-form', 'address-form']) {
+    e.element('#' + id).querySelector = selector => e.element('#' + id + ' ' + selector);
+    e.element('#' + id).elements = {is_default: {checked: false}, notify_support: {checked: true}};
+  }
+  e.element('#checkout-form').elements = Object.fromEntries(
+    ['recipient', 'phone', 'address'].map(key => [key, e.element('#checkout-form [name="' + key + '"]')]));
+  e.run(fs.readFileSync('app/static/account_features.js', 'utf8'));
+  e.run('updateAccount()');
+  return e;
+}
+const savedAddress = {id: 9, recipient: '小林', phone: '13900009999', address: '上海市测试地址001号', is_default: 1};
+test('account views discard an earlier response after leaving and reopening the same view', async () => {
+  for (const view of ['addresses', 'coupons', 'history', 'settings']) {
+    const e = checkoutWithFeatures(), waiting = deferred();
+    const result = marker => view === 'addresses' ? [{...savedAddress, recipient: marker}]
+      : view === 'coupons' ? [{id: 1, name: marker, kind: 'amount', value: 1000}]
+      : view === 'history' ? {items: [{...product(), viewed_at: '2026-12-01T00:00:00Z', name: marker}], total: 1, page_size: 10, page: 1}
+      : {name: marker, phone: '13800138000'};
+    e.respond = () => waiting.promise;
+    const opening = e.click({feature: view});
+    await tick();
+    e.run("closeDialog('feature-dialog')");
+    e.respond = () => response(result('最新内容'));
+    await e.click({feature: view});
+    waiting.resolve(response(result('过期内容')));
+    await opening;
+    assert.match(e.element('#feature-content').innerHTML, /最新内容/);
+    assert.doesNotMatch(e.element('#feature-content').innerHTML, /过期内容/);
+  }
+});
+test('account views discard private data from a previous login even for the same buyer', async () => {
+  for (const nextId of [7, 8]) {
+    const e = checkoutWithFeatures(), waiting = deferred();
+    e.respond = () => waiting.promise;
+    const opening = e.click({feature: 'addresses'});
+    await tick();
+    e.run('resetBuyer(null); updateAccount(); resetBuyer({id: ' + nextId + ', name: "新会话"}); updateAccount()');
+    e.respond = () => response([{...savedAddress, recipient: '新会话地址'}]);
+    await e.click({feature: 'addresses'});
+    waiting.resolve(response([{...savedAddress, recipient: '旧会话私有地址'}]));
+    await opening;
+    assert.match(e.element('#feature-content').innerHTML, /新会话地址/);
+    assert.doesNotMatch(e.element('#feature-content').innerHTML, /旧会话/);
+  }
+});
+test('settings submissions cannot restore an old identity or affect a new login', async () => {
+  for (const nextId of [null, 7, 8]) {
+    for (const status of [200, 409]) {
+      const e = checkoutWithFeatures(), waiting = deferred();
+      e.respond = () => waiting.promise;
+      const saving = e.submitFeature('settings-form');
+      await tick();
+      e.run('resetBuyer(null); updateAccount()');
+      if (nextId) {
+        e.run('resetBuyer({id: ' + nextId + ', name: "新会话"}); updateAccount()');
+        // A newer save owns the button and error area.
+        e.element('#settings-form [type="submit"]').disabled = true;
+      }
+      waiting.resolve(response({name: '旧昵称', phone: '13800138000', detail: '旧请求失败'}, status));
+      await saving;
+      assert.equal(e.state.user?.id ?? null, nextId);
+      if (nextId) assert.equal(e.state.user.name, '新会话');
+      assert.equal(e.element('#settings-form .form-error').textContent, '');
+      assert.doesNotMatch(e.element('#toast').textContent, /设置已保存/);
+      if (nextId) assert.equal(e.element('#settings-form [type="submit"]').disabled, true);
+    }
+  }
+});
+test('an old address deletion cannot refresh or notify the new buyer', async () => {
+  const e = checkoutWithFeatures(), waiting = deferred();
+  e.respond = url => url === '/api/addresses/9' ? waiting.promise : response([]);
+  const deleting = e.click({featureAction: 'delete-address', id: '9'});
+  await tick();
+  e.run('resetBuyer(null); updateAccount(); resetBuyer({id: 8, name: "新会话"}); updateAccount()');
+  await e.click({feature: 'addresses'});
+  const count = e.requests.length;
+  waiting.resolve(response([]));
+  await deleting;
+  assert.equal(e.requests.length, count);
+});
+test('an expired account-view error does not replace the new view with an error toast', async () => {
+  const e = checkoutWithFeatures(), waiting = deferred();
+  e.respond = () => waiting.promise;
+  const opening = e.click({feature: 'addresses'});
+  await tick();
+  e.respond = () => response({name: '当前昵称'});
+  await e.click({feature: 'settings'});
+  waiting.resolve(response({detail: '旧页面加载失败'}, 503));
+  await opening;
+  assert.match(e.element('#feature-content').innerHTML, /当前昵称/);
+  assert.doesNotMatch(e.element('#toast').textContent, /旧页面加载失败/);
+});
+test('history pagination discards a slower response from the previous page', async () => {
+  const e = checkoutWithFeatures(), waiting = deferred();
+  const result = page => ({items: [{...product(), name: '历史第' + page + '页'}], total: 30, page_size: 10, page});
+  e.respond = () => response(result(1));
+  await e.click({feature: 'history'});
+  e.respond = () => waiting.promise;
+  const second = e.click({featureAction: 'history-page', page: '2'});
+  await tick();
+  e.respond = () => response(result(3));
+  await e.click({featureAction: 'history-page', page: '3'});
+  waiting.resolve(response(result(2)));
+  await second;
+  assert.match(e.element('#feature-content').innerHTML, /历史第3页/);
+  assert.doesNotMatch(e.element('#feature-content').innerHTML, /历史第2页/);
+});
+test('an earlier address save cannot close or unlock a reopened address editor', async () => {
+  for (const status of [200, 409]) {
+    const e = checkoutWithFeatures(), waiting = deferred();
+    await e.click({featureAction: 'new-address'});
+    e.respond = () => waiting.promise;
+    const saving = e.submitFeature('address-form');
+    await tick();
+    e.run("closeDialog('address-editor')");
+    await e.click({featureAction: 'new-address'});
+    assert.equal(e.element('#address-form [type="submit"]').disabled, false);
+    e.element('#address-form [type="submit"]').disabled = true;
+    waiting.resolve(response({detail: '旧地址保存失败'}, status));
+    await saving;
+    assert.equal(e.element('#address-editor').open, true);
+    assert.equal(e.element('#address-form [type="submit"]').disabled, true);
+    assert.equal(e.element('#address-form .form-error').textContent, '');
+    assert.doesNotMatch(e.element('#toast').textContent, /地址已保存/);
+    assert.deepEqual(e.requests, ['/api/addresses']);
+  }
+});
+test('a password response after logout cannot reset or notify the new login', async () => {
+  for (const status of [200, 409]) {
+    const e = checkoutWithFeatures(), waiting = deferred();
+    let resets = 0;
+    e.element('#password-form').reset = () => ++resets;
+    e.respond = () => waiting.promise;
+    const saving = e.submitFeature('password-form');
+    await tick();
+    e.run('resetBuyer(null); updateAccount(); resetBuyer({id: 8, name: "新会话"}); updateAccount()');
+    waiting.resolve(response({message: '旧密码修改完成', detail: '旧密码修改失败'}, status));
+    await saving;
+    assert.equal(resets, 0);
+    assert.equal(e.element('#password-form .form-error').textContent, '');
+    assert.doesNotMatch(e.element('#toast').textContent, /旧密码/);
+  }
+});
+test('current settings and password submissions still update and report success', async () => {
+  const e = checkoutWithFeatures();
+  e.respond = url => response(url === '/api/settings' ? {name: '已保存昵称'} : {message: '密码修改成功'});
+  await e.submitFeature('settings-form');
+  assert.equal(e.state.user.id, 7);
+  assert.equal(e.state.user.name, '已保存昵称');
+  assert.equal(e.element('#account-label').textContent, '已保存昵称');
+  assert.match(e.element('#toast').textContent, /设置已保存/);
+  assert.equal(e.element('#settings-form [type="submit"]').disabled, false);
+  let resets = 0;
+  e.element('#password-form').reset = () => ++resets;
+  await e.submitFeature('password-form');
+  assert.equal(resets, 1);
+  assert.match(e.element('#toast').textContent, /密码修改成功/);
+  assert.equal(e.element('#password-form [type="submit"]').disabled, false);
+});
+test('typing while checkout loads takes priority over the default address', async () => {
+  const e = checkoutWithFeatures(), waiting = deferred();
+  e.respond = url => url === '/api/addresses' ? waiting.promise : response([]);
+  e.run('openCheckout(2)');
+  const input = '#checkout-form [name="address"]';
+  e.element(input).value = '买家刚填写的地址';
+  await e.fire(input, 'input');
+  e.run('window.mallFeatures.checkoutCartChanged()');
+  assert.equal(e.element('#checkout-form [type="submit"]').disabled, true);
+  await e.submit();
+  assert.deepEqual(e.requests, ['/api/addresses', '/api/coupons']);
+  waiting.resolve(response([savedAddress]));
+  await tick();
+  assert.equal(e.element(input).value, '买家刚填写的地址');
+  assert.equal(e.element('#checkout-address').value, '');
+  assert.equal(e.element('#checkout-form [type="submit"]').disabled, false);
+  e.run("closeDialog('checkout-dialog'); openCheckout(2)");
+  await tick();
+  assert.equal(e.element(input).value, '买家刚填写的地址');
+});
+test('reopening checkout reloads the selected address and ignores an earlier response for the same store', async () => {
+  for (const status of [200, 503]) {
+    const e = checkoutWithFeatures(), waiting = deferred();
+    let addresses = response([savedAddress]);
+    e.respond = url => url === '/api/addresses' ? addresses : response([]);
+    e.run('openCheckout(2)');
+    await tick();
+    const form = e.element('#checkout-form');
+    assert.equal(form.elements.address.value, savedAddress.address);
+    addresses = waiting.promise;
+    e.run("closeDialog('checkout-dialog'); openCheckout(2)");
+    addresses = response([{...savedAddress, address: '重新核对的地址', is_default: 0}]);
+    e.run("closeDialog('checkout-dialog'); openCheckout(2)");
+    await tick();
+    waiting.resolve(response(status === 200 ? [savedAddress] : {detail: '旧请求失败'}, status));
+    await tick();
+    assert.equal(form.elements.address.value, '重新核对的地址');
+    assert.equal(Number(e.element('#checkout-address').value), savedAddress.id);
+    assert.doesNotMatch(e.element('#checkout-error').textContent, /旧请求失败/);
+    addresses = response([{...savedAddress, id: 10, address: '另一处默认地址'}]);
+    e.run("closeDialog('checkout-dialog'); openCheckout(2)");
+    await tick();
+    assert.equal(e.element('#checkout-address').value, '');
+    assert.equal(form.elements.address.value, '');
+    assert.match(e.element('#checkout-error').textContent, /重新选择/);
+  }
+});
+test('failed loading of saved checkout choices allows manual entry without stale selections', async () => {
+  const e = checkoutWithFeatures();
+  e.respond = url => response(url === '/api/addresses' ? [savedAddress] : []);
+  e.run('openCheckout(2)');
+  await tick();
+  e.respond = () => response({detail: '暂不可用'}, 503);
+  e.run("closeDialog('checkout-dialog'); openCheckout(2)");
+  await tick();
+  assert.equal(e.element('#checkout-address').value, '');
+  assert.equal(e.element('#checkout-form').elements.address.value, '');
+  assert.equal(e.element('#checkout-form [type="submit"]').disabled, false);
+  assert.match(e.element('#checkout-error').textContent, /手动填写/);
+});
+test('refund details arriving after logout cannot open the refund dialog', async () => {
+  const e = checkoutWithFeatures(), waiting = deferred(), entered = deferred();
+  e.respond = url => {
+    if (url === '/api/auth/logout') return response({});
+    entered.resolve();
+    return waiting.promise;
+  };
+  const opening = e.click({featureAction: 'refund', order: 'ORDER-1'});
+  await entered.promise;
+  await e.fire('#logout-button', 'click');
+  waiting.resolve(response(order()));
+  await opening;
+  assert.equal(e.element('#refund-dialog').open, false);
+  assert.equal(e.element('#refund-summary').textContent, '');
+});
+test('an earlier refund response leaves the new buyer’s refund form usable', async () => {
+  for (const status of [200, 409]) {
+    const e = checkoutWithFeatures(), waiting = deferred();
+    e.respond = url => url.endsWith('/refund') ? waiting.promise : response({...order(), id: url.split('/').pop()});
+    await e.click({featureAction: 'refund', order: 'ORDER-1'});
+    const submitting = e.submitRefund();
+    e.run('resetBuyer({id: 8})');
+    await e.click({featureAction: 'refund', order: 'ORDER-2'});
+    waiting.resolve(response({detail: '旧订单退款失败'}, status));
+    await submitting;
+    assert.deepEqual(e.requests, ['/api/orders/ORDER-1', '/api/orders/ORDER-1/refund', '/api/orders/ORDER-2']);
+    assert.equal(e.element('#refund-dialog').open, true);
+    assert.match(e.element('#refund-summary').textContent, /ORDER-2/);
+    assert.equal(e.element('#refund-form .form-error').textContent, '');
+    assert.equal(e.element('#refund-form [type="submit"]').disabled, false);
+  }
+});
+test('a new login can query its pending order while an older query is outstanding', async () => {
+  const e = checkout(), waiting = deferred(), buyer = e.state.user;
+  await e.submit();
+  const key = e.saved().key, base = e.respond;
+  let queries = 0;
+  e.respond = (url, options) => {
+    if (url.includes('by-idempotency')) return ++queries === 1 ? waiting.promise : response({}, 404);
+    return base(url, options);
+  };
+  const old = e.run('recoverPendingCheckout()');
+  e.state.user = null;
+  e.run('updateAccount()');
+  e.state.user = {...buyer};
+  e.run('updateAccount()');
+  await tick();
+  waiting.resolve(response(order()));
+  await old;
+  assert.equal(queries, 2);
+  assert.equal(e.saved().key, key);
+  assert.equal(e.element('#orders-dialog').open, false);
+  assert.match(e.element('#pending-checkout-message').textContent, /尚未查到/);
+});
+test('signing back in during checkout preparation cancels the old submission', async () => {
+  const e = checkout(), entered = deferred(), waiting = deferred(), buyer = e.state.user;
+  const fingerprint = e.window.MallCheckoutIntent.fingerprint;
+  e.window.MallCheckoutIntent.fingerprint = async (payload, items) => {
+    entered.resolve();
+    await waiting.promise;
+    return fingerprint(payload, items);
+  };
+  const pending = e.submit();
+  await entered.promise;
+  e.state.user = null;
+  e.run('updateAccount()');
+  e.state.user = {...buyer};
+  e.run('updateAccount()');
+  assert.equal(e.state.checkoutSubmitting, false);
+  waiting.resolve();
+  await pending;
+  assert.equal(e.posts.length, 0);
+  assert.equal(e.saved(), null);
+});
 test('late unauthorized storefront response cannot sign out a new account',async()=>{
   const e=checkout(),waiting=deferred();e.respond=()=>waiting.promise;const request=e.run(`api('/cart')`);
   e.state.user={id:8,name:'其他人'};e.run('updateAccount()');waiting.resolve(response({detail:'expired'},401));
   await assert.rejects(request);assert.equal(e.state.user.id,8);assert.equal(e.requests.length,1);
 });
+test('checkout waits for cart writes and never switches a removed store to the only one left', async () => {
+  const e = checkout(), waiting = deferred(), base = e.respond;
+  e.window.mallFeatures.checkoutOpened = async () => {};
+  e.respond = (url, options) => url === '/api/cart/1' ? waiting.promise : base(url, options);
+  const changing = e.run("handleAction({dataset:{action:'quantity', id:1, quantity:2}})");
+  e.run('openCheckout(2)');
+  assert.equal(e.element('#checkout-dialog').open, false);
+  assert.match(e.element('#toast').textContent, /购物车正在更新/);
+  await e.submit();
+  assert.equal(e.posts.length, 0);
+  waiting.resolve(response({...e.state.cart, groups: [{...e.state.cart.groups[0], store_id: 3}]}));
+  await changing;
+  e.run('openCheckout(2)');
+  assert.equal(e.element('#checkout-dialog').open, false);
+  e.run('openCheckout(3)');
+  assert.equal(e.element('#checkout-dialog').open, true);
+});
+test('a cart conflict refreshes the displayed store and requires a new confirmation', async () => {
+  const e = checkoutWithFeatures();
+  const original = e.state.cart.groups[0], nextRevision = 'b'.repeat(64);
+  const updated = {...e.state.cart, groups: [{...original, cart_revision: nextRevision, total: 11000, shipping_fee: 1100}]};
+  e.respond = (url, options) => {
+    if (url === '/api/orders') {
+      e.posts.push(JSON.parse(options.body));
+      return response({detail: '购物车费用已变化'}, 409);
+    }
+    if (url === '/api/cart') return response(updated);
+    return response([]);
+  };
+  e.run('openCheckout(2)');
+  await tick();
+  await e.submit();
+  assert.equal(e.posts[0].cart_revision, original.cart_revision);
+  assert.equal(e.saved(), null);
+  assert.equal(e.state.cart.groups[0].cart_revision, nextRevision);
+  assert.match(e.element('#checkout-error').textContent, /重新.*核对/);
+  await e.submit();
+  assert.equal(e.posts.length, 1);
+  e.run("closeDialog('checkout-dialog'); openCheckout(2)");
+  await tick();
+  await e.submit();
+  assert.equal(e.posts[1].cart_revision, nextRevision);
+  assert.notEqual(e.posts[1].idempotency_key, e.posts[0].idempotency_key);
+});
+test('a revision change before submit requires review and preserves any unknown order key', async () => {
+  const e = checkout();
+  await e.submit();
+  const key = e.saved().key;
+  e.state.cart.groups[0].cart_revision = 'c'.repeat(64);
+  await e.submit();
+  assert.equal(e.posts.length, 1);
+  assert.equal(e.saved().key, key);
+  assert.match(e.element('#checkout-error').textContent, /重新.*核对/);
+});
 test('duplicate click in one tab cannot enter a second checkout mutation',async()=>{
   const e=checkout(),waiting=deferred();e.respond=async(url,options={})=>{if(options.method==='POST'){e.posts.push(JSON.parse(options.body));return waiting.promise;}return response({});};
   const first=e.submit();for(let count=0;count<10&&!e.posts.length;count++)await tick();
-  e.element('#checkout-form [type=submit]').disabled=false;await e.submit();assert.equal(e.posts.length,1);
+  e.element('#checkout-form [type="submit"]').disabled=false;await e.submit();assert.equal(e.posts.length,1);
   waiting.resolve(response({detail:'busy'},503));await first;assert.equal(e.state.checkoutSubmitting,false);
 });
 test('invalid order success shape retains pending intent for confirmation',async()=>{

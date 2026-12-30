@@ -247,6 +247,18 @@ def openapi_document():
                 else:
                     properties[field.name]['default'] = field.default
             name = route.model.__name__
+            if name in {'AdminProductInput', 'AdminProductUpdateInput'}:
+                from app.product_images import IMAGE_PATTERN
+                properties['image'].update(pattern='^' + IMAGE_PATTERN + '$')
+                properties['images'] = {'type':['array','null'], 'default':None, 'maxItems':29,
+                    'description':'省略或null保留已有相册；相册含主图最多9张，详情图最多20张。',
+                    'items':{'type':'object','additionalProperties':False,'required':['image'],
+                        'properties':{'image':{'type':'string','maxLength':100,'pattern':'^' + IMAGE_PATTERN + '$'},
+                            'alt':{'type':'string','maxLength':100,'default':''},
+                            'kind':{'type':'string','enum':['gallery','detail'],'default':'gallery'}}}}
+            if name == 'CheckoutInput':
+                properties['cart_revision'].update(type=['string', 'null'], pattern='^[0-9a-f]{64}$',
+                    description='购物车中所选店铺的版本。创建新订单时核对商品与费用，选择已存地址时同时核对收货信息。')
             if name == 'NotificationReadInput':
                 properties['ids'] = {'type':'array','minItems':1,'maxItems':100,
                     'items':{'type':'string','minLength':1,'maxLength':160,'pattern':r'^[A-Za-z0-9_:-]+$'}}

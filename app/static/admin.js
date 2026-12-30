@@ -4,7 +4,9 @@ const $ = selector => document.querySelector(selector);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
 const money = cents => window.MallPreferences ? window.MallPreferences.formatAmount(cents) : (cents / 100).toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const date = value => window.MallPreferences ? window.MallPreferences.formatDate(value) : value ? new Date(value).toLocaleString('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}) : '—';
-const imageURL = value => /^\/media\/[a-f0-9]{64}\.(png|jpg|webp)$/.test(value) ? value : `/static/images/${encodeURIComponent(value)}.svg`;
+const imageURL = (value, size = 'thumb') => /^\/media\/[a-f0-9]{64}\.(png|jpg|webp)$/.test(value)
+  ? value + (size === 'original' ? '' : '?size=' + size)
+  : '/static/images/' + encodeURIComponent(value) + (/\.(png|jpg|webp)$/.test(value) ? '' : '.svg');
 const paths = {
   grid:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
   package:'<path d="m12 3 9 5v9l-9 5-9-5V8l9-5ZM3 8l9 5 9-5M12 13v9M7 6l9 5"/>',
@@ -346,19 +348,77 @@ async function loadCurrent({explicit = false} = {}) {
   } finally { if (sequence === requestSequence) $('#admin-refresh').disabled = false; }
 }
 
+function renderProductImages() {
+  const rows = state.productImages || [], main = $('#product-image-value').value;
+  for (const kind of ['gallery', 'detail']) {
+    $('#product-' + kind + '-list').innerHTML = rows.map((item, index) => {
+      if (item.kind !== kind) return '';
+      const cover = kind === 'gallery' && item.image === main;
+      const disabled = state.uploadBusy ? ' disabled' : '';
+      return '<article class="editor-image-card"><img loading="lazy" width="120" height="120" src="' + imageURL(item.image) + '" alt="' + escapeHTML(item.alt) + '">' +
+        '<label>图片说明<input data-image-alt="' + index + '" maxlength="100" value="' + escapeHTML(item.alt) + '"' + disabled + '></label><div class="editor-image-actions">' +
+        (kind === 'gallery' ? '<button type="button" data-image-command="cover" data-index="' + index + '"' + disabled + '>' + (cover ? '当前主图' : '设为主图') + '</button>' : '') +
+        '<button type="button" aria-label="图片前移" data-image-command="up" data-index="' + index + '"' + disabled + '>前移</button>' +
+        '<button type="button" aria-label="图片后移" data-image-command="down" data-index="' + index + '"' + disabled + '>后移</button>' +
+        '<button type="button" data-image-command="remove" data-index="' + index + '"' + (cover ? ' disabled title="请先设置其他主图"' : disabled) + '>移除</button></div></article>';
+    }).join('');
+    $('#product-' + kind + '-count').textContent = rows.filter(item => item.kind === kind).length + ' / ' + (kind === 'gallery' ? 9 : 20);
+  }
+}
+
+$('#product-editor').addEventListener('click', event => {
+  const button = event.target.closest('[data-image-command]');
+  if (!button || button.disabled || state.uploadBusy) return;
+  const rows = state.productImages, index = Number(button.dataset.index), item = rows?.[index];
+  if (!item) return;
+  const action = button.dataset.imageCommand;
+  if (action === 'cover') { selectProductImage(item.image); return; }
+  if (action === 'remove') {
+    if (item.kind === 'gallery' && item.image === $('#product-image-value').value) return;
+    rows.splice(index, 1);
+  } else {
+    const indices = rows.map((row, i) => row.kind === item.kind ? i : -1).filter(i => i >= 0);
+    const target = indices[indices.indexOf(index) + (action === 'up' ? -1 : 1)];
+    if (target === undefined) return;
+    [rows[index], rows[target]] = [rows[target], rows[index]];
+  }
+  renderProductImages();
+});
+$('#product-editor').addEventListener('input', event => {
+  if (!event.target.matches('[data-image-alt]')) return;
+  const item = state.productImages?.[Number(event.target.dataset.imageAlt)];
+  if (item) item.alt = event.target.value;
+});
+$('#product-editor').addEventListener('close', () => { ++state.editorGeneration; });
+
 function selectProductImage(value) {
+  const rows = state.productImages || [];
+  if (!rows.some(item => item.kind === 'gallery' && item.image === value)) {
+    if (rows.filter(item => item.kind === 'gallery').length >= 9) {
+      toast('相册含主图最多9张，请先移除一张');
+      $('#product-image-select').value = $('#product-image-value').value;
+      return false;
+    }
+    rows.push({image:value,alt:'',kind:'gallery'});
+  }
+  state.productImages = rows;
   $('#product-image-value').value = value;
-  $('#product-preview-image').src = imageURL(value);
+  $('#product-preview-image').src = imageURL(value, 'detail');
+  renderProductImages();
+  return true;
 }
 
 async function openProductEditor(productId = null) {
+  const generation = ++state.editorGeneration;
   await loadOptions();
+  if (generation !== state.editorGeneration) return;
   const product = productId ? await api(`/admin/products/${productId}`) : {name:'',subtitle:'',category:state.options.categories[0] || '家居生活',price:6900,original_price:9900,stock:50,image:'mug',badge:'',color:'#eae5ed',description:'',detail_html:'',params:[],is_active:1,store_id:state.options.stores.find(s=>s.is_active)?.id||1};
+  if (generation !== state.editorGeneration) return;
   state.editProduct = product;
-  ++state.editorGeneration;
+  state.productImages = (product.images || [{image:product.image,alt:'',kind:'gallery'}]).map(item => ({...item}));
   state.uploadBusy = false;
   $('#product-save').disabled = false;
-  $('#product-upload').disabled = false;
+  for (const selector of ['#product-upload','#product-gallery-upload','#product-detail-upload','#product-image-select']) $(selector).disabled = false;
   $('#product-upload').value = '';
   $('#product-upload-note').textContent = 'PNG、JPEG 或 WebP，最大 2 MB。';
   $('#product-form').reset();
@@ -502,6 +562,7 @@ $('#product-form').addEventListener('submit',async event => {
     payload.params = parseParams(values.params_raw || '');
     delete payload.params_raw;
     payload.detail_html = values.detail_html || '';
+    payload.images = state.productImages.map(item => ({image:item.image,alt:item.alt,kind:item.kind}));
     if (payload.original_price < payload.price) throw new Error('划线价不能低于售价');
     if (!Number.isInteger(payload.stock)) throw new Error('库存必须为整数');
     const productId = state.editProduct.id;
@@ -517,24 +578,60 @@ $('#product-form').addEventListener('submit',async event => {
 
 $('#product-image-select').addEventListener('change',event => selectProductImage(event.target.value));
 $('#product-color').addEventListener('input',event => { $('#product-image-preview').style.background = event.target.value; });
-$('#product-upload').addEventListener('change',async event => {
-  const file = event.target.files[0];
-  if (!file || state.uploadBusy) return;
-  if (file.size > 2 * 1024 * 1024) { toast('图片不能超过 2 MB'); event.target.value = ''; return; }
-  if (!['image/png','image/jpeg','image/webp'].includes(file.type)) { toast('请选择 PNG、JPEG 或 WebP 图片'); event.target.value = ''; return; }
-  const generation = state.editorGeneration;
-  state.uploadBusy = true;$('#product-save').disabled = true;event.target.disabled = true;
-  $('#product-upload-note').textContent = '正在上传图片…';
+async function uploadProductPictures(event, kind, replaceMain = false) {
+  const files = Array.from(event.target.files || []);
+  if (!files.length || state.uploadBusy) return;
+  const maximum = kind === 'gallery' ? 9 : 20;
+  if (state.productImages.filter(item => item.kind === kind).length + files.length > maximum) {
+    toast(kind === 'gallery' ? '相册含主图最多9张，请先移除图片' : '详情图最多20张');
+    event.target.value = '';return;
+  }
+  if (files.some(file => file.size > 2 * 1024 * 1024 || !['image/png','image/jpeg','image/webp'].includes(file.type))) {
+    toast('请选择最大2 MB的PNG、JPEG或WebP图片');event.target.value='';return;
+  }
+  const generation = state.editorGeneration, failures = [];
+  state.uploadBusy = true;$('#product-save').disabled = true;
+  for (const selector of ['#product-upload','#product-gallery-upload','#product-detail-upload','#product-image-select']) $(selector).disabled = true;
+  renderProductImages();
   try {
-    const encoded = await new Promise((resolve,reject) => { const reader = new FileReader();reader.onload = () => resolve(String(reader.result).split(',')[1]);reader.onerror = () => reject(new Error('图片读取失败'));reader.readAsDataURL(file); });
-    const result = await api('/admin/images',{method:'POST',body:JSON.stringify({filename:file.name,data_base64:encoded})});
-    if (generation !== state.editorGeneration) return;
-    $('#product-image-select').add(new Option('已上传的主图',result.image));
-    $('#product-image-select').value = result.image;selectProductImage(result.image);
-    $('#product-upload-note').textContent = '图片上传成功，保存商品后会展示在商城。';
-  } catch (error) { if (generation === state.editorGeneration) { $('#product-upload-note').textContent = friendlyError(error);toast(friendlyError(error)); } }
-  finally { if (generation === state.editorGeneration) { state.uploadBusy = false;$('#product-save').disabled = false;event.target.disabled = false;event.target.value = ''; } }
-});
+    for (let index = 0; index < files.length; index++) {
+      if (generation !== state.editorGeneration) return;
+      const file = files[index];
+      $('#product-upload-note').textContent = '正在上传 ' + (index + 1) + ' / ' + files.length + '：' + file.name;
+      try {
+        const encoded = await new Promise((resolve,reject) => {
+          const reader = new FileReader();reader.onload = () => resolve(String(reader.result).split(',')[1]);
+          reader.onerror = () => reject(new Error('图片读取失败'));reader.readAsDataURL(file);
+        });
+        if (generation !== state.editorGeneration) return;
+        const result = await api('/admin/images',{method:'POST',body:JSON.stringify({filename:file.name,data_base64:encoded})});
+        if (generation !== state.editorGeneration) return;
+        if (!state.productImages.some(item => item.kind === kind && item.image === result.image))
+          state.productImages.push({image:result.image,alt:'',kind});
+        if (replaceMain) {
+          $('#product-image-select').add(new Option('已上传图片',result.image));
+          $('#product-image-select').value=result.image;selectProductImage(result.image);
+        }
+        renderProductImages();
+      } catch (error) {
+        if (generation !== state.editorGeneration) return;
+        failures.push(file.name + '：' + friendlyError(error));
+      }
+    }
+    $('#product-upload-note').textContent = failures.length
+      ? failures.join('；') + '。已成功图片保留，可重新选择失败文件重试。'
+      : '图片上传成功，保存商品后生效。';
+  } finally {
+    if (generation === state.editorGeneration) {
+      state.uploadBusy=false;$('#product-save').disabled=false;
+      for (const selector of ['#product-upload','#product-gallery-upload','#product-detail-upload','#product-image-select']) $(selector).disabled=false;
+      event.target.value='';renderProductImages();
+    }
+  }
+}
+$('#product-upload').addEventListener('change',event => uploadProductPictures(event, 'gallery', true));
+$('#product-gallery-upload').addEventListener('change',event => uploadProductPictures(event, 'gallery'));
+$('#product-detail-upload').addEventListener('change',event => uploadProductPictures(event, 'detail'));
 
 $('#shipment-form').addEventListener('submit',async event => {
   event.preventDefault();

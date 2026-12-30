@@ -163,6 +163,26 @@ CREATE TABLE IF NOT EXISTS `products` (
     CHECK (is_active IN (0,1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE IF NOT EXISTS media_assets (
+    image VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    store_id BIGINT, uploaded_by BIGINT NOT NULL, created_at BIGINT NOT NULL,
+    state VARCHAR(16) NOT NULL DEFAULT 'ready',
+    KEY media_assets_gc (state,created_at),
+    FOREIGN KEY (store_id) REFERENCES stores(id),
+    FOREIGN KEY (uploaded_by) REFERENCES users(id),
+    CHECK(state IN ('ready','deleting','deleted'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS product_images (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, product_id BIGINT NOT NULL,
+    image VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    alt VARCHAR(100) NOT NULL DEFAULT '', kind VARCHAR(16) NOT NULL, position BIGINT NOT NULL,
+    UNIQUE KEY product_images_unique (product_id,kind,image),
+    KEY product_images_order (product_id,position,id),
+    FOREIGN KEY (product_id) REFERENCES products(id),
+    CHECK(kind IN ('gallery','detail'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE IF NOT EXISTS `cart_items` (
     `user_id` BIGINT NOT NULL,
     `product_id` BIGINT NOT NULL,

@@ -11,7 +11,7 @@ from app.mysql import MySQLDatabase
 from app.config import load_environment
 from app.security import is_password_hash
 
-TABLES = ('system_settings', 'stores', 'users', 'credentials', 'products', 'coupons', 'orders', 'order_items', 'sessions',
+TABLES = ('system_settings', 'stores', 'users', 'credentials', 'products', 'media_assets', 'product_images', 'coupons', 'orders', 'order_items', 'sessions',
           'cart_items', 'addresses', 'user_coupons', 'refunds', 'tracking_events',
           'browsing_history', 'reviews', 'comments', 'conversations', 'support_messages',
           'login_events', 'notification_reads', 'audit_logs')
@@ -37,7 +37,7 @@ def copy_snapshot(source, target):
                     # This optional singleton did not exist before site settings.
                     # The target schema is current; an old source keeps defaults
                     # by leaving the new table empty rather than mutating a backup.
-                    if table in {'system_settings', 'login_events', 'notification_reads'}:
+                    if table in {'system_settings', 'login_events', 'notification_reads', 'media_assets', 'product_images'}:
                         counts[table] = 0
                         continue
                     raise ValueError(f'源SQLite缺少{table}表，请先使用当前版本完成升级并备份')

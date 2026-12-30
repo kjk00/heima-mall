@@ -215,6 +215,28 @@ class MallTests(unittest.TestCase):
         self.assertEqual(self.client.request('DELETE', '/api/cart/6')['json']['count'], 0)
         self.assertEqual(self.client.get('/api/cart')['json']['shipping_fee'], 0)
 
+    def test_checkout_rejects_stale_cart_and_replays_before_rechecking_it(self):
+        original = self.add(6)['groups'][0]
+        current = self.add(6)['groups'][0]
+        before = self.product(6)
+        payload = dict(self.checkout_payload(), store_id=original['store_id'], cart_revision=original['cart_revision'])
+        stale = self.client.post('/api/orders', payload)
+        self.assertEqual(stale['status'], 409)
+        self.assertIn('购物车', stale['json']['detail'])
+        self.assertEqual(self.client.get('/api/orders')['json']['total'], 0)
+        self.assertEqual(self.product(6)['stock'], before['stock'])
+        self.assertEqual(self.client.get('/api/cart')['json']['groups'], [current])
+        self.assertEqual(self.client.post('/api/orders', dict(payload, cart_revision='invalid'))['status'], 422)
+
+        payload['cart_revision'] = current['cart_revision']
+        created = self.client.post('/api/orders', payload)
+        self.assertEqual(created['status'], 201)
+        self.assertEqual(created['json']['items'][0]['quantity'], 2)
+        self.add(6)
+        replay = self.client.post('/api/orders', payload)
+        self.assertEqual(replay['json']['id'], created['json']['id'])
+        self.assertEqual(self.client.get('/api/cart')['json']['count'], 1)
+
     def test_checkout_snapshot_idempotency_and_cancel(self):
         before = self.product()
         self.add(1, 2)

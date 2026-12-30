@@ -64,19 +64,32 @@ async def fetch_documents(connection, product_ids):
     return [document(row, params[row['id']]) for row in rows], [i for i in product_ids if i not in found]
 
 
-async def bulk_apply(es, alias, documents, deletes):
+async def bulk_apply(es, alias, documents, deletes, *, require_alias=False):
     operations = []
+    expected = []
     for doc in documents:
         operations.append({'index': {'_index': alias, '_id': doc['id']}})
         operations.append(doc)
+        expected.append(('index', str(doc['id'])))
     for product_id in deletes:
         operations.append({'delete': {'_index': alias, '_id': product_id}})
+        expected.append(('delete', str(product_id)))
     if not operations:
         return
-    response = await es.bulk(operations=operations)
-    if response.get('errors'):
-        failed = [item for item in response['items'] if next(iter(item.values())).get('error')]
-        raise RuntimeError(f'ES批量写入失败：{failed[:3]}')
+    response = await es.bulk(operations=operations, require_alias=require_alias)
+    items = response.get('items')
+    if response.get('errors') is not False or not isinstance(items, list) or len(items) != len(expected):
+        raise RuntimeError('ES批量写入失败或结果不完整')
+    for (action, product_id), item in zip(expected, items):
+        result = item.get(action) if isinstance(item, dict) and len(item) == 1 else None
+        if not isinstance(result, dict) or result.get('_id') != product_id or 'error' in result:
+            raise RuntimeError('ES批量写入结果与请求不符')
+        status = result.get('status')
+        # A redelivered delete may already have removed the document.
+        if action == 'delete' and status == 404 and result.get('result') == 'not_found':
+            continue
+        if status != 200 and not (action == 'index' and status == 201):
+            raise RuntimeError('ES批量写入未确认成功')
 
 
 async def publish_confirmed(channel, queue_name, body):
@@ -146,7 +159,8 @@ async def consume_once(message, database, es, alias, *, channel=None, invalid_qu
             batch = product_ids[offset:offset + RELAY_BATCH]
             async with database.connection() as connection:
                 documents, deletes = await fetch_documents(connection, batch)
-            await bulk_apply(es, alias, documents, deletes)
+            # Auto-creating a concrete index here would block the next alias swap.
+            await bulk_apply(es, alias, documents, deletes, require_alias=True)
 
 
 async def consumer_loop(queue, database, es, alias, health=None, *, channel=None, invalid_queue=None):
@@ -230,20 +244,19 @@ async def _reindex_locked(database, es, alias):
     await es.indices.create(index=target, **index_body())
     swap_started = False
     try:
-        operations = []
+        documents = []
         async for doc in iter_product_documents(database):
-            operations.append({'index': {'_index': target, '_id': doc['id']}})
-            operations.append(doc)
-            if len(operations) >= 2 * BULK_BATCH:
-                response = await es.bulk(operations=operations)
-                if response.get('errors'):
-                    raise RuntimeError('ES重建索引批量写入失败')
-                operations = []
-        if operations:
-            response = await es.bulk(operations=operations)
-            if response.get('errors'):
-                raise RuntimeError('ES重建索引批量写入失败')
-        await es.indices.refresh(index=target)
+            documents.append(doc)
+            if len(documents) >= BULK_BATCH:
+                await bulk_apply(es, target, documents, [])
+                documents = []
+        if documents:
+            await bulk_apply(es, target, documents, [])
+        refresh = await es.indices.refresh(index=target)
+        shards = refresh.get('_shards', {})
+        total = shards.get('total')
+        if type(total) is not int or total < 1 or shards.get('successful') != total or shards.get('failed') != 0:
+            raise RuntimeError('ES重建索引分片刷新不完整')
         previous = []
         if await es.indices.exists_alias(name=alias):
             previous = list((await es.indices.get_alias(name=alias)).keys())
@@ -253,7 +266,7 @@ async def _reindex_locked(database, es, alias):
         # not move. Keep the target rather than risk deleting the live index.
         swap_started = True
         response = await es.indices.update_aliases(actions=actions)
-        if not response.get('acknowledged'):
+        if response.get('acknowledged') is not True or response.get('errors', False) is not False:
             raise RuntimeError('搜索索引别名切换结果未确认，保留新索引以供核对')
     except BaseException:
         if not swap_started:
@@ -408,7 +421,10 @@ async def run_search_sync(database, should_stop=lambda: False, health=None):
             try:
                 while not should_stop():
                     if consumer.done():
-                        consumer.result()
+                        # An exhausted iterator or a cancelled child also needs a new subscription.
+                        if health is not None:
+                            health.failure('search_consumer')
+                        raise RuntimeError('商品同步消费者意外退出')
                     try:
                         relayed = await relay_once(database, channel, queue_name)
                         now = time.monotonic()
@@ -427,7 +443,7 @@ async def run_search_sync(database, should_stop=lambda: False, health=None):
                         if health is not None:
                             health.success('search_sync', relayed=relayed)
                             # An idle consumer is healthy; preserve actual consume failures.
-                            if not health.workers['search_consumer']['consecutive_failures']:
+                            if not consumer.done() and not health.workers['search_consumer']['consecutive_failures']:
                                 health.success('search_consumer')
                     except asyncio.CancelledError:
                         raise
@@ -438,10 +454,10 @@ async def run_search_sync(database, should_stop=lambda: False, health=None):
                     await asyncio.sleep(interval)
             finally:
                 consumer.cancel()
-                # Cleanup errors must not mask the original exception (a masked
-                # CancelledError would turn shutdown into an endless retry loop).
-                with suppress(Exception):
-                    await asyncio.wait_for(asyncio.shield(consumer), timeout=5)
+                # Collect child cancellation as a result, while preserving cancellation of this worker.
+                cleanup = asyncio.gather(consumer, return_exceptions=True)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(cleanup), timeout=5)
             return
         except asyncio.CancelledError:
             raise
@@ -450,14 +466,14 @@ async def run_search_sync(database, should_stop=lambda: False, health=None):
                 health.failure('search_sync')
             delay = min(60, retry_delay * random.uniform(0.8, 1.2))
             LOGGER.warning('Elasticsearch/RabbitMQ连接失败，稍后重试')
-            await asyncio.sleep(delay)
-            retry_delay = min(60, retry_delay * 2)
         finally:
             if connection is not None:
                 with suppress(Exception, TimeoutError):
                     await asyncio.wait_for(connection.close(), timeout=5)
             with suppress(Exception, TimeoutError):
                 await asyncio.wait_for(es.close(), timeout=5)
+        await asyncio.sleep(delay)
+        retry_delay = min(60, retry_delay * 2)
 
 
 @contextmanager

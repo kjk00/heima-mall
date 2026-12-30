@@ -18,6 +18,8 @@ from app.async_contract import transaction
 from app.errors import MallError
 from app.image_validation import image_extension
 from app.schemas import number, text
+from app.product_images import (read_images, replace_images, normalize_images,
+                                html_images, validate_references)
 
 ASSETS = Path(__file__).resolve().parent / 'static' / 'images'
 PRODUCT_COLUMNS = ('name', 'subtitle', 'category', 'price', 'original_price', 'stock',
@@ -215,8 +217,10 @@ async def admin_options(user, connection):
     require_admin(user)
     where, args = scope_clause(user)
     categories = [row[0] for row in (await connection.execute('SELECT DISTINCT category FROM products WHERE ' + where + ' ORDER BY category', args))]
-    images = [{'image': file.stem, 'label': file.stem, 'url': f'/static/images/{file.name}'}
-              for file in sorted(ASSETS.glob('*.svg')) if file.stem != 'favicon']
+    images = [{'image': file.stem if file.suffix == '.svg' else file.name,
+               'label': file.stem, 'url': f'/static/images/{file.name}'}
+              for file in sorted(ASSETS.iterdir())
+              if file.suffix in {'.svg', '.png', '.jpg', '.webp'} and file.stem not in {'favicon', 'image-unavailable'}]
     where, args = scope_clause(user, 'id')
     stores=[dict(r) for r in (await connection.execute('SELECT id,name,is_active FROM stores WHERE ' + where + ' ORDER BY id', args))]
     return {'categories': categories, 'images': images,'stores':stores}
@@ -300,7 +304,10 @@ def validate_image(image, request):
         if not request.app.state.storage.exists(image.removeprefix('/media/')):
             raise MallError(422, '商品图片不存在，请选择素材或重新上传')
     else:
-        path = ASSETS / f'{image}.svg'
+        from app.product_images import IMAGE_REF
+        if not IMAGE_REF.fullmatch(image):
+            raise MallError(422, '商品图片地址不正确')
+        path = ASSETS / (image if '.' in image else f'{image}.svg')
         if not path.is_file() or path.name == 'favicon.svg':
             raise MallError(422, '商品图片不存在，请选择素材或重新上传')
 
@@ -312,15 +319,17 @@ async def validate_image_async(image, request):
 async def admin_create_product(payload, user, request, connection):
     from app.shops import store_row
     require_admin(user)
-    (await validate_image_async(payload.image, request))
     values = asdict(payload)
     values['store_id']=store_scope(user, payload.store_id) or 1
     values['params_json']=json.dumps(values['params'], ensure_ascii=False)
     async with transaction(connection):
         (await store_row(values['store_id'],connection,active=payload.is_active))
+        images = normalize_images(payload.images or [], payload.image)
+        await validate_product_images(images, payload.detail_html, values['store_id'], user, request, connection)
         result = (await connection.execute(f"INSERT INTO products ({','.join(PRODUCT_COLUMNS)}) VALUES ({','.join('?' for _ in PRODUCT_COLUMNS)})",
                                     [values[column] for column in PRODUCT_COLUMNS]))
         product_id = result.lastrowid
+        await replace_images(connection, product_id, images)
     await mirror_params(product_id, connection)
     return (await admin_product(product_id, user, connection))
 
@@ -328,20 +337,28 @@ async def admin_create_product(payload, user, request, connection):
 async def admin_update_product(product_id, payload, user, request, connection):
     from app.shops import store_row
     require_admin(user)
-    (await validate_image_async(payload.image, request))
     values = asdict(payload)
     values['params_json']=json.dumps(values['params'], ensure_ascii=False)
     async with transaction(connection):
         current = await admin_product_row(product_id, user, connection)
         values['store_id']=store_scope(user, payload.store_id or current['store_id'])
         (await store_row(values['store_id'],connection,active=payload.is_active))
+        before_images = await read_images(connection, product_id, current['image'])
+        images = payload.images
+        if images is None:
+            images = [item for item in before_images if not (
+                payload.image != current['image'] and item['kind'] == 'gallery' and item['image'] == current['image'])]
+        images = normalize_images(images, payload.image)
+        await validate_product_images(images, payload.detail_html, values['store_id'], user, request, connection)
         result = (await connection.execute('UPDATE products SET ' + ','.join(column + '=?' for column in PRODUCT_COLUMNS) + ',version=version+1 WHERE id=? AND version=?',
                                     [values[column] for column in PRODUCT_COLUMNS] + [product_id, payload.version]))
         if result.rowcount != 1:
             raise MallError(409, '商品或库存已发生变化，请重新打开编辑窗口后保存')
+        await replace_images(connection, product_id, images)
         after = await admin_product_row(product_id, user, connection)
         await audit_event(connection, user, request, 'product_update', 'product', product_id,
-                          product_audit_snapshot(current), product_audit_snapshot(after))
+                          product_audit_snapshot(current) | {'images': before_images},
+                          product_audit_snapshot(after) | {'images': images})
     await mirror_params(product_id, connection)
     return (await admin_product(product_id, user, connection))
 
@@ -374,7 +391,14 @@ async def admin_product_status(product_id, payload, user, connection, request=No
     return (await admin_product(product_id, user, connection))
 
 
-def admin_upload_image(payload, user, request):
+async def validate_product_images(images, detail_html, store_id, user, request, connection):
+    references = {item['image'] for item in images} | html_images(detail_html)
+    await validate_references(connection, references, user, store_id)
+    for image in references:
+        await validate_image_async(image, request)
+
+
+async def admin_upload_image(payload, user, request, connection):
     require_admin(user)
     try:
         content = base64.b64decode(payload.data_base64, validate=True)
@@ -385,8 +409,21 @@ def admin_upload_image(payload, user, request):
     extension = image_extension(content)
     name = hashlib.sha256(content).hexdigest() + '.' + extension
     content_type = {'png': 'image/png', 'jpg': 'image/jpeg', 'webp': 'image/webp'}[extension]
-    request.app.state.storage.put(name, content, content_type)
-    return {'image': '/media/' + name, 'url': '/media/' + name, 'size': len(content)}
+    image = '/media/' + name
+    async with transaction(connection):
+        row = (await connection.execute('SELECT store_id,state FROM media_assets WHERE image=?', (image,))).fetchone()
+        if row and (row['state'] != 'ready' or not user.get('is_super_admin') and row['store_id'] not in (None, user['store_id'])):
+            raise MallError(409, '图片已被回收或属于其他店铺，请使用其他素材')
+        await asyncio.to_thread(request.app.state.storage.put, name, content, content_type)
+        if not row:
+            await connection.execute('INSERT INTO media_assets(image,store_id,uploaded_by,created_at) VALUES (?,?,?,?)',
+                (image, None if user.get('is_super_admin') else user['store_id'], user['id'], int(time.time())))
+        else:
+            # Re-selecting identical bytes starts a fresh grace period before save.
+            await connection.execute('UPDATE media_assets SET created_at=? WHERE image=?',
+                                     (int(time.time()), image))
+    return {'image': image, 'url': image, 'size': len(content),
+            'thumbnail_url': image + '?size=thumb', 'detail_url': image + '?size=detail'}
 
 
 async def admin_order(order_id, user, connection):

@@ -348,6 +348,55 @@ class BackupRecoveryTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())['status'], 'verified')
         self.assertFalse(self.process.called)
 
+    def test_verify_and_restore_reject_inconsistent_metadata_before_mysql(self):
+        snapshot, _ = self.create()
+        manifest = backup.read_manifest(snapshot)
+        self.process.reset_mock()
+        for change in ({'media': None},
+                       {'media': {'local': 'included', 'object_store': {
+                           'coverage': 'configured-bucket-current-objects', 'objects': 1}}},
+                       {'source_server_uuid': None}, {'source_database': 'invalid/name'},
+                       {'created_at': '2026-01-01T00:00:00'}):
+            with self.subTest(change=change):
+                (snapshot / 'manifest.json').write_text(json.dumps(manifest | change))
+                with redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()):
+                    self.assertEqual(backup.main(['verify', '--backup', str(snapshot)]), 1)
+                self.assertEqual(json.loads(errors.getvalue())['status'], 'failed')
+                with self.assertRaises(backup.BackupError):
+                    self.recovery(snapshot)
+                self.process.assert_not_called()
+                self.assertFalse((self.root / 'restored-media').exists())
+
+    def test_changed_replica_manifest_prevents_publication_and_retention(self):
+        replica = self.root / 'replica'
+        replica.mkdir()
+        copy_tree = backup.copy_tree
+
+        def copy_with_changed_metadata(source, destination):
+            copy_tree(source, destination)
+            if destination.parent == replica:
+                manifest = backup.read_manifest(destination)
+                (destination / 'manifest.json').write_text(json.dumps(manifest | {'source_database': 'other'}))
+
+        with patch.object(backup.os.path, 'ismount', return_value=True):
+            first, _ = self.create(replica=replica)
+            with patch.object(backup, 'copy_tree', side_effect=copy_with_changed_metadata):
+                with self.assertRaisesRegex(backup.BackupError, '清单不一致'):
+                    self.create(replica=replica, keep=1)
+        self.assertEqual(list(replica.glob('backup-*')), [replica / first.name])
+        self.assertFalse(list(replica.glob('.partial-*')))
+        self.assertTrue(first.exists())
+        self.assertEqual(len(list(self.destination.glob('backup-*'))), 2)
+
+    def test_mount_lost_during_dump_stops_before_replica_writes(self):
+        replica = self.root / 'replica'
+        replica.mkdir()
+        with patch.object(backup.os.path, 'ismount', side_effect=[True, False]):
+            with self.assertRaisesRegex(backup.BackupError, '挂载'):
+                self.create(replica=replica)
+        self.assertEqual(list(replica.iterdir()), [])
+        self.assertEqual(len(list(self.destination.glob('backup-*'))), 1)
+
     def check_latest(self, *options, success=True):
         output, errors = io.StringIO(), io.StringIO()
         args = ['check-latest', '--destination', str(self.destination), '--source-uuid', SOURCE_UUID,

@@ -22,7 +22,11 @@ const $ = selector => document.querySelector(selector);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
 const money = cents => window.MallPreferences ? window.MallPreferences.formatAmount(cents) : (cents / 100).toLocaleString(typeof state !== 'undefined' && state?.systemSettings?.language === 'en-US' ? 'en-US' : 'zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const price = cents => Number.isInteger(cents / 100) ? (window.MallPreferences ? window.MallPreferences.formatNumber(cents / 100) : String(cents / 100)) : money(cents);
-const image = product => /^\/media\/[a-f0-9]{64}\.(png|jpg|webp)$/.test(product.image) ? product.image : `/static/images/${encodeURIComponent(product.image)}.svg`;
+const image = (product, size = 'thumb') => {
+  const value = product.image || '';
+  if (/^\/media\/[a-f0-9]{64}\.(png|jpg|webp)$/.test(value)) return value + (size === 'original' ? '' : '?size=' + size);
+  return '/static/images/' + encodeURIComponent(value) + (/\.(png|jpg|webp)$/.test(value) ? '' : '.svg');
+};
 const PRODUCT_PAGE_SIZE = 24;
 const DEFAULT_SYSTEM_SETTINGS = Object.freeze({
   site_name: '黑马商城', announcement: '给日常多一点灵感',
@@ -204,11 +208,7 @@ async function api(path, options = {}, retryAuth = true) {
     const error = new Error(message || '操作失败，请稍后重试');
     window.MallRequest.markHttpError(error,response,options);
     if (state.user === identity && (response.status === 401 || (response.status === 403 && String(message).includes('账号已停用'))) && path !== '/auth/login') {
-      state.user = null;
-      applyCart({items: [], count: 0, subtotal: 0, shipping_fee: 0, total: 0});
-      $('#orders-list').innerHTML = '';
-      for (const id of ['cart-dialog','checkout-dialog','orders-dialog','account-dialog']) closeDialog(id);
-      window.mallFeatures?.reset();
+      resetBuyer(null);
     }
     throw error;
   }
@@ -330,8 +330,19 @@ function applyCatalogAvailability(result) {
   if ($('#checkout-dialog').open) window.mallFeatures?.checkoutCartChanged();
 }
 
-let checkoutIntentOwner = null;
-let checkoutRecovery = null;
+let buyerSession = {ownerId: null, read: 0};
+function resetBuyer(user) {
+  state.user = user;
+  for (const id of ['cart-dialog','checkout-dialog','orders-dialog','account-dialog']) closeDialog(id);
+  window.mallFeatures?.reset();
+  state.ordersPage = 1;
+  $('#orders-list').innerHTML = '';
+  $('#orders-pagination').innerHTML = '';
+  $('#checkout-form').reset();
+  state.checkoutStoreId = null;
+  state.checkoutRevision = null;
+  applyCart({items: [], groups: [], count: 0, subtotal: 0, shipping_fee: 0, total: 0});
+}
 function renderCheckoutIntent(message = '') {
   const notice = $('#pending-checkout-notice');
   if (!notice) return;
@@ -339,10 +350,11 @@ function renderCheckoutIntent(message = '') {
   $('#pending-checkout-message').textContent = message || state.checkoutIntentError || '你有一笔结果待确认的订单。请先查询，避免重复下单；重试时将使用原订单标识。';
   $('#pending-checkout-query').disabled = !state.checkoutIntent;
 }
-function syncCheckoutIntentOwner() {
+function syncBuyerSession() {
   const ownerId = state.user?.id || null;
-  if (ownerId === checkoutIntentOwner) return;
-  checkoutIntentOwner = ownerId;
+  if (ownerId === buyerSession.ownerId) return;
+  buyerSession = {ownerId, read: 0};
+  state.checkoutSubmitting = false;
   state.checkoutIntent = null; state.checkoutIntentError = ''; state.checkoutKey = null;
   try { state.checkoutIntent = window.MallCheckoutIntent?.read(ownerId) || null; }
   catch (error) { state.checkoutIntentError = error.message || '无法读取待确认订单，请检查本地存储后再结算。'; }
@@ -357,45 +369,58 @@ function checkoutPayloadChanged() {
     if ($('#checkout-dialog').open) $('#checkout-error').textContent = '待确认订单的信息已变化，请先查询原订单。重试须保持原商品及收货信息，原订单标识将保留。';
   }
 }
-function acceptCreatedOrder(order,intent) {
+function acceptCreatedOrder(order, intent, submittedCart = null) {
+  const session = buyerSession;
   if (state.user?.id !== intent.userId || state.checkoutIntent?.key !== intent.key) return;
   if (!order || typeof order.id !== 'string' || !Array.isArray(order.items) || order.store_id !== intent.storeId) {
     const error = new Error('订单响应异常，结果待确认，请先查询原订单。'); error.resultUnknown = true; throw error;
   }
+  const status = order.is_expired ? 'expired' : order.status;
+  let message = status === 'paid' ? '订单已支付' : '订单' + (statusLabel[status] || '已确认');
+  if (status === 'pending' && submittedCart) message = '订单已创建，待支付，点击「演示支付」完成体验';
   try { window.MallCheckoutIntent.clear(intent.userId,intent.key); }
-  catch { toast('订单已创建，但本地恢复记录清理失败；再次查询只会返回同一订单。'); }
+  catch { message += '，本地恢复记录清理失败，再次查询只会返回同一订单。'; }
   state.checkoutIntent = null; state.checkoutKey = null; renderCheckoutIntent();
   publishShopChange('orders'); publishShopChange('products');
-  const groups = (state.cart.groups || []).filter(group => group.store_id !== order.store_id);
-  applyCart({groups,items:groups.flatMap(group=>group.items),count:groups.reduce((sum,g)=>sum+g.count,0),subtotal:groups.reduce((sum,g)=>sum+g.subtotal,0),shipping_fee:groups.reduce((sum,g)=>sum+g.shipping_fee,0),total:groups.reduce((sum,g)=>sum+g.total,0)});
   closeDialog('checkout-dialog'); state.ordersPage = 1;
+  // A recovered order may predate new purchases from the same store.
+  if (submittedCart?.groups && submittedCart === state.cart && status === 'pending') {
+    const groups = submittedCart.groups.filter(group => group.store_id !== order.store_id);
+    const sum = field => groups.reduce((total, group) => total + group[field], 0);
+    applyCart({groups, items: groups.flatMap(group => group.items), count: sum('count'),
+      subtotal: sum('subtotal'), shipping_fee: sum('shipping_fee'), total: sum('total')});
+  }
   $('#orders-list').innerHTML = renderOrder(order); $('#orders-pagination').hidden = true; showDialog('orders-dialog');
-  toast('订单已确认创建，点击「演示支付」完成体验');
-  api('/cart').then(cart => { if (state.user?.id === intent.userId) applyCart(cart); })
-    .catch(error => { if (state.user?.id === intent.userId) toast(`订单已创建，购物车刷新失败：${friendlyError(error)}`); });
-  loadOrders().catch(error => { if (state.user?.id === intent.userId) toast(`订单已创建，列表刷新失败：${friendlyError(error)}`); });
-  Promise.resolve().then(() => loadProducts()).catch(error => toast(`订单已创建，商品刷新失败：${friendlyError(error)}`));
+  toast(message);
+  function reportFailure(resource, error) {
+    if (session === buyerSession) toast(message + '，' + resource + '刷新失败：' + friendlyError(error));
+  }
+  refreshCart().catch(error => reportFailure('购物车', error));
+  loadOrders().catch(error => reportFailure('列表', error));
+  loadProducts().catch(error => reportFailure('商品', error));
 }
 async function recoverPendingCheckout() {
   const intent = state.checkoutIntent;
   if (!intent || state.user?.id !== intent.userId) return;
-  if (checkoutRecovery?.key === intent.key) return checkoutRecovery.promise;
+  const session = buyerSession;
+  if (session.recovery?.key === intent.key) return session.recovery.promise;
+  const isCurrent = () => session === buyerSession && state.checkoutIntent?.key === intent.key;
   const pending = {key:intent.key};
   pending.promise = (async () => {
     renderCheckoutIntent('正在查询待确认订单…');
     try {
       const order = await api('/orders/by-idempotency/' + encodeURIComponent(intent.key));
-      if (state.user?.id !== intent.userId || state.checkoutIntent?.key !== intent.key) return;
+      if (!isCurrent()) return;
       acceptCreatedOrder(order,intent);
       return order;
     } catch (error) {
-      if (state.user?.id !== intent.userId || state.checkoutIntent?.key !== intent.key) return;
+      if (!isCurrent()) return;
       renderCheckoutIntent(error.status === 404
         ? '尚未查到原订单，原请求仍可能正在处理。请稍后再查询；如需重试，须用原信息和原订单标识提交，勿另建订单。'
         : '订单结果仍待确认：' + friendlyError(error));
-    } finally { if (checkoutRecovery === pending) checkoutRecovery = null; }
+    } finally { if (session.recovery === pending) session.recovery = null; }
   })();
-  checkoutRecovery = pending; return pending.promise;
+  session.recovery = pending; return pending.promise;
 }
 
 function updatePageSettingsPermissions() {
@@ -542,7 +567,7 @@ function updateAccount() {
   $('#profile-admin-link').hidden = !canManage;
   updatePageSettingsPermissions();
   window.mallFeatures?.accountChanged();
-  syncCheckoutIntentOwner();
+  syncBuyerSession();
 }
 
 async function refreshCaptcha() {
@@ -801,10 +826,39 @@ async function showProduct(productId) {
 }
 
 function applyCart(cart) {
+  ++buyerSession.read;
   const signature = items => JSON.stringify(items.map(item => [item.id,item.quantity,item.price,item.is_active,item.store_id,item.store_version,item.store_active]));
   if (signature(state.cart.items) !== signature(cart.items)) checkoutPayloadChanged();
   state.cart = cart; updateAccount(); renderCart();
   if ($('#checkout-dialog').open) { window.mallFeatures?.checkoutCartChanged(); }
+}
+
+async function refreshCart() {
+  const session = buyerSession;
+  const request = ++session.read;
+  const cart = await api('/cart');
+  if (session !== buyerSession) return false;
+  // A newer read or a completed write supersedes this snapshot.
+  if (request === session.read) applyCart(cart);
+  return true;
+}
+
+async function changeCart(path, options) {
+  const session = buyerSession;
+  const ownerId = state.user?.id;
+  const isCurrent = () => session === buyerSession && state.user?.id === ownerId;
+  async function send() {
+    if (!ownerId || !isCurrent()) return false;
+    const cart = await api(path, options);
+    if (!isCurrent()) return false;
+    applyCart(cart);
+    return true;
+  }
+  // Each mutation returns the entire cart. Send them in click order, even after a rejection.
+  const write = session.pending ? session.pending.then(send, send) : send();
+  session.pending = write;
+  try { return await write; }
+  finally { if (session.pending === write) session.pending = null; }
 }
 
 async function addToCart(productId) {
@@ -814,10 +868,10 @@ async function addToCart(productId) {
     const desired = window.MallPreferences?.get().default_quantity || 1;
     const knownProduct = state.products.find(product => product.id === productId) || window.mallPages?.currentProduct?.();
     const quantity = knownProduct?.id === productId && Number.isSafeInteger(knownProduct.stock) && knownProduct.stock > 0 ? Math.min(desired,knownProduct.stock) : desired;
-    applyCart(await api('/cart', {method: 'POST', body: JSON.stringify({product_id: productId, quantity})}));
-    toast('已加入购物车，离喜欢又近了一步');
+    const added = await changeCart('/cart', {method: 'POST', body: JSON.stringify({product_id: productId, quantity})});
+    if (added) toast('已加入购物车，离喜欢又近了一步');
   } catch (error) {
-    if (error.status === 401) { state.user = null; applyCart({items: [], count: 0}); requestLogin(productId); }
+    if (error.status === 401) { if (!state.user) requestLogin(productId); }
     else throw error;
   }
 }
@@ -829,6 +883,20 @@ function summaryHTML(cart) {
 function checkoutCart() {
   return state.cart.groups?.find(g=>g.store_id===state.checkoutStoreId) || {items:[],count:0,subtotal:0,shipping_fee:0,total:0};
 }
+const cartUpdating = '购物车正在更新，请稍后核对商品再结算。';
+function checkoutCartError(cart) {
+  if (!cart.items.length || cart.cart_revision !== state.checkoutRevision) return '本店购物车已变化，请重新打开购物车核对后再结算。';
+  if (!cart.store_active) return '店铺已暂停营业';
+  if (cart.items.some(item => !item.is_active || item.quantity > item.stock)) return '请先处理已下架或库存不足的商品。';
+  return '';
+}
+
+function updateCheckoutButton() {
+  const message = checkoutCartError(checkoutCart());
+  $('#checkout-form [type="submit"]').disabled = Boolean(state.catalogReadOnly || state.checkoutSubmitting || state.checkoutLoading || message);
+  if (message) $('#checkout-error').textContent = message;
+}
+
 function renderCart() {
   const bulk = $('#cart-bulk-actions'); if (bulk) bulk.hidden = !state.cart.items.length;
   const selectAll = $('#cart-select-all'); if (selectAll) selectAll.checked = false;
@@ -849,8 +917,7 @@ function renderCart() {
 
 async function openCart() {
   if (!state.user) { requestLogin(null, 'cart'); return; }
-  applyCart(await api('/cart'));
-  showDialog('cart-dialog');
+  if (await refreshCart()) showDialog('cart-dialog');
 }
 
 let bulkCartBusy = false;
@@ -861,20 +928,19 @@ async function removeSelectedCartItems() {
   const status = $('#cart-bulk-status');
   if (!items.length) { if (status) status.textContent = '请先选择要移除的商品。'; return; }
   if ((window.MallPreferences?.get().confirm_bulk_delete ?? true) && !window.confirm(`确定从购物车移除选中的 ${items.length} 种商品？`)) return;
-  const ownerId = state.user.id, failures = []; let updated = null, removed = 0;
+  const ownerId = state.user.id, session = buyerSession, failures = [];
+  let removed = 0;
   bulkCartBusy = true; $('#cart-remove-selected').disabled = true;
   if (status) status.textContent = '正在移除选中商品…';
   try {
     for (const item of items) {
-      if (state.user?.id !== ownerId) break;
+      if (session !== buyerSession || state.user?.id !== ownerId) return;
       try {
-        const cart = await api(`/cart/${item.id}`,{method:'DELETE'});
-        if (state.user?.id !== ownerId) break;
-        updated = cart; ++removed;
+        if (!await changeCart('/cart/' + item.id, {method:'DELETE'})) return;
+        ++removed;
       } catch (error) { if (state.user?.id === ownerId) failures.push(`${item.name}：${friendlyError(error)}`); }
     }
-    if (state.user?.id !== ownerId) return;
-    if (updated) applyCart(updated);
+    if (session !== buyerSession || state.user?.id !== ownerId) return;
     if (status) status.textContent = `已移除 ${removed} 种商品。` + (failures.length ? `失败 ${failures.length} 种：${failures.join('；')}。可重新选择重试。` : '');
   } finally { bulkCartBusy = false; $('#cart-remove-selected').disabled = false; }
 }
@@ -882,15 +948,17 @@ async function removeSelectedCartItems() {
 function openCheckout(storeId=null) {
   if (state.checkoutSubmitting) { toast('订单正在提交，请等待结果后再切换结算店铺。'); return; }
   if (state.catalogReadOnly) { toast('当前为只读快照，价格库存恢复确认后才能结算。'); return; }
-  syncCheckoutIntentOwner();
+  syncBuyerSession();
+  if (buyerSession.pending) { toast(cartUpdating); return; }
   if (state.checkoutIntentError) { toast(state.checkoutIntentError); return; }
   if (!state.cart.items.length) return;
   const groups=state.cart.groups||[];
-  const group=groups.find(g=>g.store_id===storeId)||(groups.length===1?groups[0]:null);
+  const group = storeId === null && groups.length === 1 ? groups[0] : groups.find(g => g.store_id === storeId);
   if(!group){toast('请选择店铺分别结算');return;}
   if (state.checkoutIntent && state.checkoutIntent.storeId !== group.store_id) { toast('请先查询原店铺的待确认订单，再结算其他店铺。'); return; }
   if(state.checkoutStoreId!==group.store_id)checkoutPayloadChanged();
   state.checkoutStoreId=group.store_id;
+  state.checkoutRevision = group.cart_revision;
   $('#checkout-store-name').textContent=`${group.store_name} · 本次只结算该店铺的 ${group.count} 件商品`;
   closeDialog('cart-dialog');
   if (!state.checkoutKey) state.checkoutKey = crypto.randomUUID();
@@ -898,13 +966,15 @@ function openCheckout(storeId=null) {
   $('#checkout-form [name="phone"]').value ||= state.user.phone;
   $('#checkout-summary').innerHTML = summaryHTML(checkoutCart());
   $('#checkout-error').textContent = state.checkoutIntent ? '已有待确认订单。本次提交将使用原订单标识，收货信息与商品须保持一致。' : '';
+  updateCheckoutButton();
   showDialog('checkout-dialog');
-  window.mallFeatures?.checkoutOpened().catch(error => { $('#checkout-error').textContent = friendlyError(error); });
+  const session = buyerSession;
+  window.mallFeatures?.checkoutOpened().catch(error => {
+    if (session === buyerSession && state.checkoutStoreId === group.store_id) $('#checkout-error').textContent = friendlyError(error);
+  });
 }
 
 const statusLabel = {pending: '待支付', unfulfilled: '待发货', shipped: '已发货', completed: '已完成', cancelled: '已取消', expired: '已过期'};
-let orderExpiryRefreshBusy = false;
-let lastOrderExpiryRefresh = 0;
 let orderRequest = 0;
 
 function paymentTime(seconds) {
@@ -928,9 +998,12 @@ function updateOrderCountdowns() {
     const button = element.closest('.order-card')?.querySelector('[data-action="pay-order"]');
     if (!seconds) { due = true; if (button) button.disabled = true; }
   });
-  if (due && !orderExpiryRefreshBusy && Date.now() - lastOrderExpiryRefresh >= 5000) {
-    orderExpiryRefreshBusy = true; lastOrderExpiryRefresh = Date.now();
-    loadOrders().then(() => publishShopChange('products')).catch(() => {}).finally(() => { orderExpiryRefreshBusy = false; });
+  const session = buyerSession;
+  if (due && !session.refreshingExpiry && Date.now() - (session.lastExpiryRefresh || 0) >= 5000) {
+    session.refreshingExpiry = true;
+    session.lastExpiryRefresh = Date.now();
+    loadOrders().then(updated => { if (updated) publishShopChange('products'); })
+      .catch(() => {}).finally(() => { session.refreshingExpiry = false; });
   }
 }
 
@@ -942,19 +1015,19 @@ function renderOrder(order) {
 }
 
 async function loadOrders() {
-  const request = ++orderRequest, page = state.ordersPage, userId = state.user?.id;
+  const request = ++orderRequest, page = state.ordersPage, session = buyerSession;
   const result = await api(`/orders?page=${page}${window.MallPreferences ? '&page_size=' + window.MallPreferences.get().catalog_page_size : ''}`);
-  if (request !== orderRequest || page !== state.ordersPage || userId !== state.user?.id) return;
+  if (request !== orderRequest || page !== state.ordersPage || session !== buyerSession) return false;
   $('#orders-list').innerHTML = result.items.length ? result.items.map(renderOrder).join('') : emptyState('还没有订单', '喜欢的好物，正等着与你相遇。');
   renderPagination('orders-pagination', result.total, page, result.page_size, 'orders-page');
   updateOrderCountdowns();
+  return true;
 }
 
 async function openOrders() {
   if (!state.user) { requestLogin(null, 'orders'); return; }
   state.ordersPage = 1;
-  await loadOrders();
-  showDialog('orders-dialog');
+  if (await loadOrders()) showDialog('orders-dialog');
 }
 
 async function handleAction(button) {
@@ -962,8 +1035,8 @@ async function handleAction(button) {
   const id = Number(button.dataset.id);
   if (action === 'detail') await showProduct(id);
   else if (action === 'add') await addToCart(id);
-  else if (action === 'quantity') applyCart(await api(`/cart/${id}`, {method: 'PATCH', body: JSON.stringify({quantity: Number(button.dataset.quantity)})}));
-  else if (action === 'remove') applyCart(await api(`/cart/${id}`, {method: 'DELETE'}));
+  else if (action === 'quantity') await changeCart('/cart/' + id, {method: 'PATCH', body: JSON.stringify({quantity: Number(button.dataset.quantity)})});
+  else if (action === 'remove') await changeCart('/cart/' + id, {method: 'DELETE'});
   else if (action === 'checkout') openCheckout(Number(button.dataset.store)||null);
   else if (action === 'reset-search') {
     window.mallPages?.catalog({home:true});
@@ -972,12 +1045,14 @@ async function handleAction(button) {
   else if (action === 'product-page') { state.page = Number(button.dataset.page); await loadProducts(); scrollCatalog(); }
   else if (action === 'orders-page') { state.ordersPage = Number(button.dataset.page); await loadOrders(); }
   else if (['pay-order','cancel-order','receive-order'].includes(action)) {
+    const session = buyerSession;
     const operation = {'pay-order':'pay','cancel-order':'cancel','receive-order':'receive'}[action];
     const order = await api(`/orders/${button.dataset.order}/${operation}`, {method: 'POST'});
+    if (session !== buyerSession) return;
     toast({'pay-order':'演示支付成功，未发生真实扣款','cancel-order':'订单已取消，库存已恢复','receive-order':'已确认收货，谢谢你的喜欢'}[action]);
     publishShopChange('orders');publishShopChange('products');
     await loadOrders();
-    await loadProducts();
+    if (session === buyerSession) await loadProducts();
     return order;
   }
 }
@@ -989,9 +1064,10 @@ document.addEventListener('click', async event => {
   if (button.dataset.auth) { setAuthMode(button.dataset.auth); return; }
   if (button.hasAttribute('data-category')) { await setCategory(button.dataset.category); return; }
   if (!button.dataset.action) return;
+  const session = buyerSession;
   button.disabled = true;
   try { await handleAction(button); }
-  catch (error) { toast(friendlyError(error)); }
+  catch (error) { if (session === buyerSession || !state.user) toast(friendlyError(error)); }
   finally { button.disabled = false; }
 });
 
@@ -1036,7 +1112,7 @@ async function submitAuth(event) {
     event.target.reset();
     toast(`欢迎你，${state.user.name}`);
     try {
-      applyCart(await api('/cart'));
+      if (!await refreshCart()) return;
       if (pendingAdd) await addToCart(pendingAdd);
       else if (afterAuth === 'cart') await openCart();
       else if (afterAuth === 'orders') await openOrders();
@@ -1123,43 +1199,56 @@ async function completeWechatLogin() {
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault();
   const button = event.target.querySelector('[type="submit"]');
-  if (button.disabled || state.checkoutSubmitting || state.catalogReadOnly || !state.user) return;
+  if (button.disabled || state.checkoutSubmitting || state.checkoutLoading || state.catalogReadOnly || !state.user) return;
   button.disabled = true;
   state.checkoutSubmitting = true;
   $('#checkout-error').textContent = '';
-  const ownerId = state.user.id; let intent, previous;
+  const ownerId = state.user.id, session = buyerSession;
+  const isCurrent = () => session === buyerSession && state.user?.id === ownerId;
+  let intent, previous;
   try {
     await window.MallCheckoutIntent.withLock(ownerId, async () => {
-      if (state.user?.id !== ownerId) return;
-      syncCheckoutIntentOwner();
+      if (!isCurrent()) return;
       if (state.checkoutIntentError) throw new Error(state.checkoutIntentError);
+      if (session.pending) throw new Error(cartUpdating);
+      const group = checkoutCart();
+      const cartError = checkoutCartError(group);
+      if (cartError) throw new Error(cartError);
       const payload = {...Object.fromEntries(new FormData(event.target)), ...window.mallFeatures?.checkoutPayload(), store_id:state.checkoutStoreId};
       const storeId = payload.store_id;
-      const cartItems = checkoutCart().items.map(item => ({id:item.id,quantity:item.quantity}));
+      const submittedCart = state.cart;
+      const cartItems = group.items.map(item => ({id:item.id,quantity:item.quantity}));
       previous = window.MallCheckoutIntent.read(ownerId);
       if (previous) { state.checkoutIntent = previous; state.checkoutKey = previous.key; renderCheckoutIntent(); }
       const fingerprint = await window.MallCheckoutIntent.fingerprint(payload,cartItems);
-      if (state.user?.id !== ownerId) return;
+      if (!isCurrent()) return;
       if (previous && (previous.storeId !== storeId || previous.fingerprint !== fingerprint))
         throw new Error('待确认订单的商品或收货信息已变化。请先查询原订单；如需重试，请恢复原信息，原订单标识将保留。');
       state.checkoutKey = previous?.key || state.checkoutKey || crypto.randomUUID();
       intent = window.MallCheckoutIntent.save({userId:ownerId,key:state.checkoutKey,fingerprint,storeId});
       state.checkoutIntent = intent; renderCheckoutIntent();
-      const order = await api('/orders',{method:'POST',body:JSON.stringify({...payload,idempotency_key:intent.key})});
-      if (state.user?.id !== ownerId) return;
-      acceptCreatedOrder(order,intent);
+      const body = {...payload, idempotency_key: intent.key, cart_revision: group.cart_revision};
+      const order = await api('/orders', {method: 'POST', body: JSON.stringify(body)});
+      if (!isCurrent()) return;
+      acceptCreatedOrder(order, intent, previous ? null : submittedCart);
     });
   } catch (error) {
-    if (state.user?.id !== ownerId) return;
+    if (!isCurrent()) return;
     if (intent && !previous && !error.resultUnknown) {
       try { window.MallCheckoutIntent.clear(ownerId,intent.key); state.checkoutIntent = null; state.checkoutKey = null; } catch {}
     }
     $('#checkout-error').textContent = friendlyError(error);
     renderCheckoutIntent(error.resultUnknown ? '订单提交结果待确认，请先查询订单。重新提交将保留原订单标识。' : '');
+    if (intent && error.status === 409) {
+      try { await refreshCart(); }
+      catch { if (isCurrent()) $('#checkout-error').textContent += '。购物车刷新失败，请稍后重新打开。'; }
+    }
   } finally {
-    state.checkoutSubmitting = false;
-    const cart = checkoutCart();
-    button.disabled = Boolean(state.catalogReadOnly || !cart.items.length || !cart.store_active || cart.items.some(item => !item.is_active || item.quantity > item.stock));
+    if (session === buyerSession) {
+      state.checkoutSubmitting = false;
+      if ($('#checkout-dialog').open) updateCheckoutButton();
+      else button.disabled = false;
+    }
   }
 });
 $('#pending-checkout-query')?.addEventListener('click', () => recoverPendingCheckout());
@@ -1188,13 +1277,13 @@ $('#page-settings-admin-link').addEventListener('click', event => {
 $('#hero-detail').addEventListener('click', () => showProduct(heroProductId).catch(error => toast(friendlyError(error))));
 $('#my-orders').addEventListener('click', async () => { closeDialog('account-dialog'); try { await openOrders(); } catch (error) { toast(friendlyError(error)); } });
 $('#logout-button').addEventListener('click', async () => {
+  const session = buyerSession;
   try {
     await api('/auth/logout', {method: 'POST'});
+    if (session !== buyerSession) return;
     publishShopChange('session');
-    state.user = null; state.checkoutKey = null; window.mallFeatures?.reset();
-    applyCart({items: [], count: 0, subtotal: 0, shipping_fee: 0, total: 0});
-    $('#checkout-form').reset();
-    closeDialog('account-dialog'); toast('已退出登录');
+    resetBuyer(null);
+    toast('已退出登录');
   } catch (error) { toast(friendlyError(error)); }
 });
 $('#search-form').addEventListener('submit', event => {
@@ -1223,14 +1312,15 @@ async function initialize() {
   await completeWechatLogin();
   window.mallFeatures?.loadStores().catch(()=>{});
   $('#year').textContent = new Date().getFullYear();
+  const session = buyerSession;
   const results = await Promise.allSettled([loadProducts(), api('/categories'), api('/auth/me')]);
   if (results[1].status === 'fulfilled') {
     renderCategories(results[1].value);
   }
-  if (results[2].status === 'fulfilled') {
+  if (results[2].status === 'fulfilled' && session === buyerSession) {
     state.user = results[2].value;
     updateAccount();
-    try { applyCart(await api('/cart')); } catch (error) { toast(friendlyError(error)); }
+    try { await refreshCart(); } catch (error) { toast(friendlyError(error)); }
   }
   await window.mallPages?.initialize();
   if (window.MallPreferences && location.pathname === '/' && !location.hash) {
@@ -1250,20 +1340,17 @@ async function syncStorefront() {
   if (syncingStorefront || document.hidden) return;
   syncingStorefront = true;
   try {
+    const session = buyerSession;
     const results = await Promise.allSettled([api('/categories'),api('/auth/me'),loadSystemSettings()]);
     if (results[0].status === 'fulfilled') renderCategories(results[0].value);
-    if (results[1].status === 'fulfilled') {
+    if (results[1].status === 'fulfilled' && session === buyerSession) {
       const user = results[1].value;
-      if (state.user && state.user.id !== user.id) {
-        for (const id of ['cart-dialog','checkout-dialog','orders-dialog','account-dialog']) closeDialog(id);
-      window.mallFeatures?.reset();
-        $('#checkout-form').reset();state.checkoutKey = null;
-      }
-      state.user = user;updateAccount();
+      if (state.user && state.user.id !== user.id) resetBuyer(user);
+      else { state.user = user; updateAccount(); }
     }
     const tasks = [loadProducts(),window.mallFeatures?.sync(),window.mallFeatures?.loadStores()];
     if (state.user) {
-      tasks.push(api('/cart').then(applyCart));
+      tasks.push(refreshCart());
       if ($('#orders-dialog').open) tasks.push(loadOrders());
     }
     await Promise.allSettled(tasks);

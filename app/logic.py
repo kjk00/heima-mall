@@ -1,4 +1,6 @@
 """Framework-independent shop operations shared by both HTTP servers."""
+import hashlib
+import json
 import os
 import secrets
 import sqlite3
@@ -142,6 +144,12 @@ def session_cookie(response, token, scope=None):
         max_age=SESSION_SECONDS, httponly=True, secure=os.getenv('COOKIE_SECURE') == '1',
         samesite='lax', path='/')
 
+def cart_revision(user_id, store_id, items, shipping_fee):
+    lines = sorted((item['id'], item['quantity'], item['price']) for item in items)
+    snapshot = json.dumps([user_id, store_id, lines, shipping_fee], separators=(',', ':'))
+    return hashlib.sha256(snapshot.encode()).hexdigest()
+
+
 async def cart_data(connection, user_id, store_id=None):
     from app.shops import product_data_many
     rows = (await connection.execute('SELECT p.*,c.quantity FROM cart_items c JOIN products p ON p.id=c.product_id WHERE c.user_id=? ORDER BY p.id', (user_id,))).fetchall()
@@ -159,6 +167,7 @@ async def cart_data(connection, user_id, store_id=None):
         group['count']=sum(i['quantity'] for i in group['items'])
         group['shipping_fee']=0 if group['subtotal']>=group['free_shipping_threshold'] else group['items'][0]['store_shipping_fee']
         group['total']=group['subtotal']+group['shipping_fee']
+        group['cart_revision'] = cart_revision(user_id, group['store_id'], group['items'], group['shipping_fee'])
     subtotal = sum((item['line_total'] for item in items))
     shipping = sum(g['shipping_fee'] for g in groups.values())
     return {'items': items, 'groups':list(groups.values()),'count': sum((item['quantity'] for item in items)), 'subtotal': subtotal, 'shipping_fee': shipping, 'total': subtotal + shipping}

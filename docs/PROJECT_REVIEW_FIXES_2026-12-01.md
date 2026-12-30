@@ -1,8 +1,10 @@
 # 2026-12-01 项目审查修复记录
 
-对应项目根目录 project-review-2026-12-01.md，共 18 项：H1–H3、M1–M9、L1–L6。原审查报告保留不变。本记录说明实现、验证结果和部署要求；首次修复后执行的真实 MySQL 迁移及 GitHub CI 结果见文末。
+对应[项目审查报告](../reports/project-review-2026-12-01.md)，共 18 项：H1–H3、M1–M9、L1–L6。报告内容保留不变，根目录的重复副本已于 2026-12-30 清理。本记录说明实现、验证结果和部署要求；首次修复后执行的真实 MySQL 迁移及 GitHub CI 结果见文末。
 
 ## 逐项处理
+
+2026-12-30 验收后的仓库清理删除了 `scripts/legacy/` 中未被运行入口或测试引用的历史手工脚本；下表保留当时的迁移和验证记录。正式测试、压测工具及验收报告继续保留。
 
 | 编号 | 修复内容 | 主要验证 |
 | --- | --- | --- |
@@ -54,7 +56,7 @@
 2. HTTPS：设置 COOKIE_SECURE=1。TRUSTED_PROXY_NETWORKS 只填写实际代理对端 IP/CIDR；入口代理须覆盖外部提供的 X-Forwarded-For 和 X-Forwarded-Proto。直接使用 Uvicorn 时加 --no-proxy-headers；启动方式仍为单 worker。
 3. 退款迁移：其他已有 MySQL 库若日常运行使用 MYSQL_INITIALIZE_SCHEMA=0，更新代码后须先使用具备建表、改表和触发器权限的管理配置，执行 MYSQL_INITIALIZE_SCHEMA=1 .venv/bin/python scripts/check_mysql_async.py --initialize，完成 refund_status 添加与历史回填，再切回运行账号和 MYSQL_INITIALIZE_SCHEMA=0。迁移支持中断后重试，已初始化字段不在每次启动时重写。本机已配置数据库现已完成该迁移。
 4. 产物归档：47 个原受版本控制的非 Markdown 报告（共 17,109,679 字节）保存在 /private/tmp/heima-review-artifacts-2026-12-01/reports/，工作区以删除呈现；未重写 Git 历史。该临时目录可能被系统清理，需要长期保存时应另行备份。
-5. 本机开发状态：旧 venv、.idea、.coverage、.pytest_cache 保存在 .local/archived-dev-state-2026-12-01/，不进入版本控制；当前 .venv 保留可用。用户原有审查报告及其他无关文件保持原样。
+5. 本机开发状态：旧 venv、.idea、.coverage、.pytest_cache 曾归档到 .local/archived-dev-state-2026-12-01/，不进入版本控制。2026-12-30 清理了归档中的旧虚拟环境和测试缓存，保留 .idea 设置与当前可用的 .venv；审查报告统一保存在 reports/。
 
 ## 后续实际执行：MySQL 迁移与 GitHub CI
 

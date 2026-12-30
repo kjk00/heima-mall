@@ -6,6 +6,7 @@ remain authoritative in SQL.
 """
 import asyncio
 from contextlib import contextmanager
+from heapq import nsmallest
 import json
 import logging
 import math
@@ -22,7 +23,7 @@ from app.errors import MallError
 LOGGER = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE_NAME = re.compile(r'([a-f0-9]{64}\.(?:png|jpg|webp))')
-ASSET_NAME = re.compile(r'[A-Za-z0-9_-]{1,100}')
+ASSET_NAME = re.compile(r'[A-Za-z0-9_-]+(?:\.(?:png|jpg|webp))?')
 MANIFEST_VERSION = 3
 ALGORITHM = 'pHash-color-layout-edge-white-v2'
 FEATURE_SHAPE = {'layout': 48, 'histogram': 24, 'edges': 8}
@@ -70,8 +71,9 @@ def product_image_bytes(image, storage, asset_root=None):
     if image.startswith('/media/'):
         match = IMAGE_NAME.fullmatch(image.removeprefix('/media/'))
         return storage.get(match.group(1)) if match else None
-    if ASSET_NAME.fullmatch(image) and image != 'favicon':
-        path = (asset_root or ROOT / 'app' / 'static' / 'images') / f'{image}.svg'
+    if len(image) <= 100 and ASSET_NAME.fullmatch(image) and image != 'favicon':
+        filename = image if '.' in image else f'{image}.svg'
+        path = (asset_root or ROOT / 'app' / 'static' / 'images') / filename
         return path.read_bytes() if path.is_file() else None
     return None
 
@@ -222,6 +224,8 @@ class VisualSearch:
         self.candidates = candidates
         self._manifest = None
         self._manifest_stamp = None
+        self._groups_manifest = None
+        self._feature_groups = None
         self._lock = threading.RLock()
 
     @classmethod
@@ -360,14 +364,35 @@ class VisualSearch:
                 return []
             query_features = image_features(query)
             ranked = []
+            for features, product_ids in self._ranking_groups():
+                matches = []
+                for product_id in product_ids:
+                    if eligible_ids is None or product_id in eligible_ids:
+                        matches.append(product_id)
+                        # A group cannot contribute more than the global budget.
+                        if len(matches) >= self.candidates:
+                            break
+                if matches:
+                    distance = feature_distance(query_features, features)
+                    ranked.extend((distance, product_id) for product_id in matches)
+            return [product_id for _distance, product_id in nsmallest(self.candidates, ranked)]
+
+    def _ranking_groups(self):
+        # Group exact feature vectors, rather than trusting an image key alone.
+        # Distinct products remain distinct results, with the same ID tie-break.
+        if self._groups_manifest is not self._manifest:
+            groups = {}
             for product_id, item in self._manifest['items'].items():
-                if eligible_ids is not None and int(product_id) not in eligible_ids:
-                    continue
                 features = item.get('features')
-                if features is not None:
-                    ranked.append((feature_distance(query_features, features), int(product_id)))
-            ranked.sort(key=lambda match: (match[0], match[1]))
-            return [product_id for _distance, product_id in ranked[:self.candidates]]
+                if features is None:
+                    continue
+                key = (features['hash'], *(tuple(features[field]) for field in FEATURE_SHAPE))
+                if key not in groups:
+                    groups[key] = (features, [])
+                groups[key][1].append(int(product_id))
+            self._feature_groups = [(features, sorted(ids)) for features, ids in groups.values()]
+            self._groups_manifest = self._manifest
+        return self._feature_groups
 
     def _sync_catalog(self, rows, revision, storage):
         catalog = {str(int(row['id'])): str(row['image']) for row in rows}
@@ -375,6 +400,9 @@ class VisualSearch:
         catalog_changed = int(self._manifest['revision']) != int(revision)
         now = time.time()
         items = {}
+        ready_images = {item['image']: item for item in old_items.values()
+                        if item.get('features') is not None}
+        generated = {}
         for product_id, image_key in catalog.items():
             old = old_items.get(product_id)
             if (old and old.get('image') == image_key
@@ -382,7 +410,12 @@ class VisualSearch:
                          or (not catalog_changed and old.get('retry_after', 0) > now))):
                 items[product_id] = old
                 continue
-            items[product_id] = self._catalog_item(image_key, storage, now)
+            if image_key in ready_images:
+                items[product_id] = ready_images[image_key]
+            else:
+                if image_key not in generated:
+                    generated[image_key] = self._catalog_item(image_key, storage, now)
+                items[product_id] = generated[image_key]
         self._persist({'version': MANIFEST_VERSION, 'algorithm': ALGORITHM,
                        'revision': int(revision), 'items': items})
 
@@ -409,8 +442,11 @@ class VisualSearch:
         items = {}
         indexed = 0
         now = time.time()
+        images = {}
         for product_id, image_key in catalog.items():
-            items[product_id] = self._catalog_item(image_key, storage, now)
+            if image_key not in images:
+                images[image_key] = self._catalog_item(image_key, storage, now)
+            items[product_id] = images[image_key]
             indexed += items[product_id]['features'] is not None
         if not indexed:
             raise RuntimeError('没有可用商品图片，无法构建图片搜索索引')
@@ -438,3 +474,5 @@ class VisualSearch:
     def close(self):
         self._manifest = None
         self._manifest_stamp = None
+        self._groups_manifest = None
+        self._feature_groups = None

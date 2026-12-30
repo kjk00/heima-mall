@@ -255,8 +255,8 @@ def create_app(database_path: str | Path | None=None):
         return templates.TemplateResponse(request=request, name='admin.html')
 
     @application.get('/media/{filename}', include_in_schema=False)
-    async def uploaded_media(filename: str):
-        content, content_type = await asyncio.to_thread(media_bytes, application.state.storage, filename)
+    async def uploaded_media(filename: str, size: str = 'original'):
+        content, content_type = await asyncio.to_thread(media_bytes, application.state.storage, filename, size)
         return Response(content=content, media_type=content_type,
                         headers={'Cache-Control': 'public, max-age=31536000, immutable'})
 
@@ -424,8 +424,8 @@ def create_app(database_path: str | Path | None=None):
         return (await admin.admin_product_status(product_id, payload, user, connection, request))
 
     @application.post('/api/admin/images', status_code=201, tags=['后台商品'])
-    async def admin_upload_image(payload: ImageUploadInput, request: Request, user: Admin):
-        return await asyncio.to_thread(admin.admin_upload_image, payload, user, request)
+    async def admin_upload_image(payload: ImageUploadInput, request: Request, user: Admin, connection: Connection):
+        return await admin.admin_upload_image(payload, user, request, connection)
 
     @application.get('/api/admin/orders', tags=['后台订单'])
     async def admin_orders(request: Request, user: Admin, connection: Connection):

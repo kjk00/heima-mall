@@ -30,6 +30,21 @@ async def address_row(address_id, user, connection):
     return dict(row)
 
 
+async def ensure_default_address(connection, user_id, edited_id=None):
+    # The caller holds the buyer lock. MySQL needs a separate read before updating this table.
+    if edited_id is None:
+        # After deletion prefer the newest remaining address.
+        row = (await connection.execute('SELECT id,is_default FROM addresses WHERE user_id=? '
+                                        'ORDER BY is_default DESC,id DESC LIMIT 1', (user_id,))).fetchone()
+    else:
+        # When unchecking the default, prefer another address, then the edited one.
+        row = (await connection.execute('SELECT id,is_default FROM addresses WHERE user_id=? '
+                                        'ORDER BY is_default DESC,(id=?) ASC,id LIMIT 1',
+                                        (user_id, edited_id))).fetchone()
+    if row and not row['is_default']:
+        await connection.execute('UPDATE addresses SET is_default=1 WHERE id=? AND user_id=?', (row['id'], user_id))
+
+
 async def save_address(payload, user, connection, address_id=None):
     if address_id is not None: (await address_row(address_id,user,connection))
     count = (await connection.execute('SELECT COUNT(*) FROM addresses WHERE user_id=?',(user['id'],))).fetchone()[0]
@@ -41,9 +56,8 @@ async def save_address(payload, user, connection, address_id=None):
         address_id = (await connection.execute('INSERT INTO addresses(recipient,phone,address,label,is_default,user_id) VALUES (?,?,?,?,?,?)',(*values,user['id']))).lastrowid
     else:
         (await connection.execute('UPDATE addresses SET recipient=?,phone=?,address=?,label=?,is_default=? WHERE id=? AND user_id=?',(*values,address_id,user['id'])))
-    # Turning off the only default picks another address (or retains this one).
-    if not (await connection.execute('SELECT 1 FROM addresses WHERE user_id=? AND is_default=1',(user['id'],))).fetchone():
-        (await connection.execute('UPDATE addresses SET is_default=1 WHERE id=(SELECT id FROM addresses WHERE user_id=? ORDER BY (id=?) ASC,id LIMIT 1)',(user['id'],address_id)))
+        if not make_default:
+            await ensure_default_address(connection, user['id'], address_id)
     return (await address_row(address_id,user,connection))
 
 
@@ -64,8 +78,7 @@ async def delete_address(address_id,user,connection):
         await connection.lock_user(user['id'])
         (await address_row(address_id,user,connection))
         (await connection.execute('DELETE FROM addresses WHERE id=? AND user_id=?',(address_id,user['id'])))
-        if not (await connection.execute('SELECT 1 FROM addresses WHERE user_id=? AND is_default=1',(user['id'],))).fetchone():
-            (await connection.execute('UPDATE addresses SET is_default=1 WHERE id=(SELECT id FROM addresses WHERE user_id=? ORDER BY id DESC LIMIT 1)',(user['id'],)))
+        await ensure_default_address(connection, user['id'])
     return (await addresses(user,connection))
 
 

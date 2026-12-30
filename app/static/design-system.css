@@ -1,0 +1,90 @@
+/* Shared surfaces; legacy accent names remain available to existing components. */
+:root {
+  --ui-bg: #f8f7f4; --ui-surface: #fff; --ui-soft: #f0efea;
+  --ui-ink: #272b27; --ui-muted: #696f67; --ui-line: #dedfd7;
+  --ui-accent: #b74327; --ui-accent-hover: #97351d; --ui-tint: #f7eae3;
+  --ui-inverse: #fff; --ui-shadow: 0 16px 48px #242a2110;
+}
+html[data-personal-theme=dark] {
+  --ui-bg: #181d1a; --ui-surface: #222923; --ui-soft: #2b342d;
+  --ui-ink: #f0f0e8; --ui-muted: #b4c0b2; --ui-line: #435045;
+  --ui-accent: #f0a386; --ui-accent-hover: #ffc2a6; --ui-tint: #453127;
+  --ui-inverse: #251e19; --ui-shadow: 0 16px 48px #0003;
+}
+@media (prefers-color-scheme: dark) {
+  html[data-personal-theme=system] {
+    --ui-bg: #181d1a; --ui-surface: #222923; --ui-soft: #2b342d;
+    --ui-ink: #f0f0e8; --ui-muted: #b4c0b2; --ui-line: #435045;
+    --ui-accent: #f0a386; --ui-accent-hover: #ffc2a6; --ui-tint: #453127;
+    --ui-inverse: #251e19; --ui-shadow: 0 16px 48px #0003;
+  }
+}
+:root:root {
+  --purple: var(--ui-accent); --purple-dark: var(--ui-accent-hover);
+  --ink: var(--ui-ink); --muted: var(--ui-muted); --line: var(--ui-line);
+  --cream: var(--ui-soft); --paper: var(--ui-bg);
+}
+html body:is(.storefront-ui, .console-ui) {
+  background: var(--ui-bg); color: var(--ui-ink);
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+body:is(.storefront-ui, .console-ui) :is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--ui-accent); outline-offset: 4px;
+}
+body:is(.storefront-ui, .console-ui) .button {
+  border-radius: 7px; min-height: 42px; font-size: 13px; font-weight: 600; gap: 14px;
+  transition: background .18s ease, border-color .18s ease, transform .18s ease;
+}
+body:is(.storefront-ui, .console-ui) .button.primary {
+  background: var(--ui-accent); color: var(--ui-inverse); border-color: var(--ui-accent);
+}
+body:is(.storefront-ui, .console-ui) .button.primary:hover { background: var(--ui-accent-hover); }
+body:is(.storefront-ui, .console-ui) .button:is(.outline, .secondary) {
+  background: var(--ui-surface); border: 1px solid var(--ui-line); color: var(--ui-ink);
+}
+body:is(.storefront-ui, .console-ui) .button:is(.outline, .secondary):hover {
+  background: var(--ui-soft); border-color: var(--ui-muted);
+}
+body:is(.storefront-ui, .console-ui) :is(.modal, .dialog, .drawer, .personal-dialog) {
+  background: var(--ui-surface); color: var(--ui-ink); border: 1px solid var(--ui-line);
+  box-shadow: 0 28px 100px #17201833; border-radius: 14px;
+}
+body:is(.storefront-ui, .console-ui) :is(.modal, .dialog, .personal-dialog) { max-height: calc(100dvh - 32px); overflow-y: auto; }
+body:is(.storefront-ui, .console-ui) :is(.modal, .dialog, .drawer, .personal-dialog)::backdrop {
+  background: #17201870; backdrop-filter: blur(5px);
+}
+body:is(.storefront-ui, .console-ui) :is(.modal, .dialog, .personal-dialog) h2 {
+  color: var(--ui-ink); font-size: 25px; letter-spacing: -.7px;
+}
+body:is(.storefront-ui, .console-ui) :is(.muted, .modal-hint, .field-note, .personal-note, .auth-note) {
+  color: var(--ui-muted); font-size: 12px; line-height: 1.8;
+}
+body:is(.storefront-ui, .console-ui) :is(.modal-eyebrow, .eyebrow, .personal-dialog header small) {
+  color: var(--ui-muted); font-size: 10px; letter-spacing: 1.7px;
+}
+body:is(.storefront-ui, .console-ui) :is(.modal, .dialog, .personal-dialog, .auth-card) label { color: var(--ui-ink); font-size: 13px; }
+body:is(.storefront-ui, .console-ui) :is(input:not([type=checkbox]):not([type=hidden]):not([type=color]), select, textarea) {
+  border-color: var(--ui-line); color: var(--ui-ink); background-color: var(--ui-surface);
+  border-radius: 7px; font-size: 13px;
+}
+body:is(.storefront-ui, .console-ui) :is(input, textarea)::placeholder { color: var(--ui-muted); opacity: .85; }
+body:is(.storefront-ui, .console-ui) input[type=checkbox] { accent-color: var(--ui-accent); }
+body:is(.storefront-ui, .console-ui) .personal-toolbar-button {
+  color: var(--ui-muted); border: 0; padding: 8px; border-radius: 6px; font-size: 12px; min-height: 36px;
+}
+body:is(.storefront-ui, .console-ui) .personal-toolbar-button:hover { background: var(--ui-soft); color: var(--ui-ink); }
+body:is(.storefront-ui, .console-ui) #notification-unread { background: var(--ui-accent); color: var(--ui-inverse); }
+body:is(.storefront-ui, .console-ui) :is(.personal-dialog fieldset, .personal-dialog footer) { border-color: var(--ui-line); }
+body:is(.storefront-ui, .console-ui) .personal-dialog .primary { background: var(--ui-accent); color: var(--ui-inverse); }
+body:is(.storefront-ui, .console-ui) :is(.personal-preview, .notification-item, .feature-card, .coupon-card) {
+  background: var(--ui-soft); border-color: var(--ui-line); color: var(--ui-ink);
+}
+body:is(.storefront-ui, .console-ui) :is(.form-error, .error) { color: #b1362b; font-size: 12px; }
+body:is(.storefront-ui, .console-ui) .toast { background: #27372d; color: #fff; font-size: 13px; }
+body:is(.storefront-ui, .console-ui) .icon-button { min-width: 36px; min-height: 36px; color: var(--ui-muted); }
+body:is(.storefront-ui, .console-ui) .icon-button:hover { background: var(--ui-soft); color: var(--ui-ink); }
+@media (prefers-reduced-motion: reduce) {
+  body:is(.storefront-ui, .console-ui) *, body:is(.storefront-ui, .console-ui) *::before, body:is(.storefront-ui, .console-ui) *::after {
+    animation: none !important; transition: none !important; scroll-behavior: auto !important;
+  }
+}

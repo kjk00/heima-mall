@@ -222,6 +222,24 @@ class AsyncORMTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((data['total'], data['average_rating']), (1, 4))
         self.assertEqual(data['items'][0]['content'], '购买后评价')
 
+    async def test_checkout_rechecks_prices_and_shipping_for_the_selected_store(self):
+        cart = await self.client.post('/api/cart', json={'product_id': 6})
+        group = cart.json()['groups'][0]
+        payload = dict(self.payload, store_id=group['store_id'])
+        for sql, identifier in [('UPDATE products SET price=price+1 WHERE id=?', 6),
+                                ('UPDATE stores SET shipping_fee=shipping_fee+1 WHERE id=?', group['store_id'])]:
+            async with self.app.state.database.connection() as connection:
+                await connection.execute(sql, (identifier,))
+            response = await self.client.post('/api/orders', json=dict(payload, cart_revision=group['cart_revision']))
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual((await self.client.get('/api/orders')).json()['total'], 0)
+            group = (await self.client.get('/api/cart')).json()['groups'][0]
+        response = await self.client.post('/api/orders', json=dict(payload, cart_revision=group['cart_revision']))
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()['total'], group['total'])
+        replay = await self.client.post('/api/orders', json=payload)
+        self.assertEqual(replay.json()['id'], response.json()['id'])
+
     async def test_async_order_payment_cancel_and_fingerprint(self):
         self.assertEqual((await self.client.post('/api/cart',json={'product_id':1})).status_code,200)
         response=await self.client.post('/api/orders',json=self.payload)
@@ -295,6 +313,48 @@ class AsyncORMTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code,status)
             self.assertEqual(response.headers['cache-control'],'no-store')
             self.assertIn('content-security-policy',response.headers)
+
+    async def test_editing_and_deleting_default_address_preserve_one_default_until_empty(self):
+        client = self.client
+        fields = {field: self.payload[field] for field in ('recipient', 'phone', 'address')}
+        ids = []
+        for name in ('家', '公司', '学校'):
+            result = await client.post('/api/addresses', json=dict(fields, label=name))
+            self.assertEqual(result.status_code, 200, result.text)
+            ids.append(result.json()['id'])
+
+        async def defaults():
+            rows = (await client.get('/api/addresses')).json()
+            return [row['id'] for row in rows if row['is_default']]
+
+        self.assertEqual(await defaults(), [ids[0]])
+        edited = await client.put(f'/api/addresses/{ids[0]}', json=dict(fields, is_default=False))
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(await defaults(), [ids[1]])
+        for index, remaining in [(1, [ids[2]]), (2, [ids[0]]), (0, [])]:
+            deleted = await client.delete(f'/api/addresses/{ids[index]}')
+            self.assertEqual(deleted.status_code, 200, deleted.text)
+            self.assertEqual(await defaults(), remaining)
+
+    async def test_reviewed_checkout_rejects_address_changes_before_reserving_coupon(self):
+        address = {field: self.payload[field] for field in ('recipient', 'phone', 'address')}
+        saved = (await self.client.post('/api/addresses', json=address)).json()
+        cart = (await self.client.post('/api/cart', json={'product_id': 1})).json()
+        group = cart['groups'][0]
+        self.assertEqual((await self.client.post('/api/coupons/1/claim')).status_code, 200)
+        payload = dict(self.payload, address_id=saved['id'], coupon_id=1, store_id=group['store_id'],
+                       cart_revision=group['cart_revision'])
+        changed = dict(address, address='更新后的收货地址')
+        response = await self.client.put(f"/api/addresses/{saved['id']}", json=changed)
+        self.assertEqual(response.status_code, 200, response.text)
+        rejected = await self.client.post('/api/orders', json=payload)
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual((await self.client.get('/api/cart')).json(), cart)
+        self.assertEqual((await self.client.get('/api/orders')).json()['total'], 0)
+        created = await self.client.post('/api/orders', json=payload | changed)
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()['address'], changed['address'])
+        self.assertEqual(created.json()['discount'], 1000)
 
     async def test_feature_routes_save_address_and_apply_coupon(self):
         response=await self.client.post('/api/addresses',json={'recipient':'测试','phone':'13900000001','address':'测试异步地址管理接口','is_default':True})

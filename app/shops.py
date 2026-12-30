@@ -47,6 +47,8 @@ async def product_detail(row,connection):
     from app import mongodb
     data=await product_data(row,connection)
     data['detail_html']=row['detail_html'] if 'detail_html' in row.keys() else ''
+    from app.product_images import read_images
+    data['images'] = await read_images(connection, row['id'], row['image'])
     path=getattr(connection,'path',None)
     data['params']=await mongodb.read_params(dict(row),path) if path is not None else mongodb.parse_params(row['params_json'] if 'params_json' in row.keys() else '[]')
     return data

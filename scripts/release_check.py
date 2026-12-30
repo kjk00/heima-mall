@@ -32,6 +32,7 @@ def main(argv=None):
         ('Python regression suite', [sys.executable, '-m', 'pytest', '-q']),
         ('JavaScript regression suite', [sys.executable, 'scripts/test_javascript.py']
          + (['--browser'] if arguments.browser else [])),
+        ('Bundled product image integrity', [sys.executable, 'scripts/check_product_images.py']),
         ('Whitespace and patch validation', ['git', 'diff', '--check']),
     ]
     if arguments.list:

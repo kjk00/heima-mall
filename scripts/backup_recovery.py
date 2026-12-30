@@ -258,13 +258,22 @@ def read_manifest(root):
     return manifest
 
 
+def validate_source(identity, database):
+    if (not isinstance(identity, str) or not UUID.fullmatch(identity)
+            or not isinstance(database, str) or not re.fullmatch('[a-zA-Z0-9_]{1,64}', database)):
+        raise BackupError('请指定有效的源实例 UUID 和数据库名')
+
+
 def verify_backup(root):
     root = Path(root)
     all_files = regular_files(root)
     manifest = read_manifest(root)
+    validate_source(manifest.get('source_server_uuid'), manifest.get('source_database'))
+    completion_time(manifest)
     entries = manifest.get('files')
     if not isinstance(entries, dict) or 'database.sql' not in entries:
         raise BackupError('备份缺少数据库校验项')
+    check_media_coverage(manifest)
     expected = {'manifest.json'}
     for name, entry in entries.items():
         relative = safe_relative(name)
@@ -311,8 +320,7 @@ def latest_snapshot(destination, source_uuid, source_database):
         manifest = read_manifest(path)
         identity = manifest.get('source_server_uuid')
         database = manifest.get('source_database')
-        if not isinstance(identity, str) or not UUID.fullmatch(identity) or not isinstance(database, str) or not database:
-            raise BackupError('已发布备份的来源标识无效')
+        validate_source(identity, database)
         if identity.lower() != source_uuid.lower() or database != source_database:
             continue
         created = completion_time(manifest)
@@ -323,7 +331,7 @@ def latest_snapshot(destination, source_uuid, source_database):
     return latest
 
 
-def check_media_coverage(manifest, require_object_store):
+def check_media_coverage(manifest):
     media = manifest.get('media')
     store = media.get('object_store') if isinstance(media, dict) else None
     if not isinstance(store, dict) or media.get('local') != 'included':
@@ -333,15 +341,13 @@ def check_media_coverage(manifest, require_object_store):
     if (coverage not in ('configured-bucket-current-objects', 'not-configured', 'excluded-by-operator')
             or type(store.get('objects')) is not int or store['objects'] != objects):
         raise BackupError('对象存储覆盖范围或文件数量无效')
-    if coverage != 'configured-bucket-current-objects' and (require_object_store or objects):
+    if coverage != 'configured-bucket-current-objects' and objects:
         raise BackupError('备份未包含所需的对象存储快照')
-    return coverage
 
 
 def check_latest(destination, source_uuid, source_database, max_age_seconds, *,
                  replica=None, min_free_bytes=0, require_object_store=False):
-    if not UUID.fullmatch(source_uuid) or not re.fullmatch('[a-zA-Z0-9_]{1,64}', source_database):
-        raise BackupError('请指定有效的源实例 UUID 和数据库名')
+    validate_source(source_uuid, source_database)
     if max_age_seconds <= 0 or min_free_bytes < 0:
         raise BackupError('最大备份年龄须为正数，最低可用空间须为非负数')
     destination = Path(destination).absolute()
@@ -358,7 +364,9 @@ def check_latest(destination, source_uuid, source_database, max_age_seconds, *,
     created, path, manifest = latest_snapshot(destination, source_uuid, source_database)
     if verify_backup(path) != manifest:
         raise BackupError('巡检期间主备份清单发生变化')
-    coverage = check_media_coverage(manifest, require_object_store)
+    coverage = manifest['media']['object_store']['coverage']
+    if require_object_store and coverage != 'configured-bucket-current-objects':
+        raise BackupError('备份未包含所需的对象存储快照')
 
     free = {'primary': shutil.disk_usage(destination).free}
     if replica is not None:
@@ -414,7 +422,6 @@ def prune_backups(destination, keep, source_uuid, source_database):
             if manifest.get('source_server_uuid') != source_uuid or manifest.get('source_database') != source_database:
                 continue
             created = completion_time(manifest)
-            check_media_coverage(manifest, require_object_store=False)
         except BackupError:
             continue
         if created <= now:
@@ -485,13 +492,18 @@ def backup(settings, destination, media_root, *, mysql='mysql', mysqldump='mysql
 
 def replicate(source, destination, keep=7):
     manifest = verify_backup(source)
+    primary = Path(source).absolute().parent
+    destination = Path(destination).absolute()
+    validate_replica_mount(primary, destination)
     with backup_lock(destination):
-        stage = private_directory(Path(destination) / ('.partial-' + Path(source).name))
+        stage = private_directory(destination / ('.partial-' + Path(source).name))
         try:
             copy_tree(source, stage)
-            verify_backup(stage)
+            if verify_backup(stage) != manifest:
+                raise BackupError('最新备份的主副本清单不一致')
             sync_tree(stage)
-            stage.rename(Path(destination) / Path(source).name)
+            validate_replica_mount(primary, destination)
+            stage.rename(destination / Path(source).name)
             sync_directory(destination)
             prune_backups(destination, keep, manifest['source_server_uuid'], manifest['source_database'])
         finally:
@@ -503,9 +515,7 @@ def restore_check(settings, target, source, media_destination, *, confirmed=Fals
     if not confirmed or not ISOLATED_NAME.fullmatch(target.name) or target.name == settings.name:
         raise BackupError('仅允许确认隔离后的新heima_restore_*数据库')
     manifest = verify_backup(source)
-    if not UUID.fullmatch(str(manifest.get('source_server_uuid', ''))):
-        raise BackupError('备份缺少可信实例标识，拒绝恢复')
-    if target.name == manifest.get('source_database'):
+    if target.name == manifest['source_database']:
         raise BackupError('不能使用源数据库名称执行恢复验证')
     media_destination = Path(media_destination).absolute()
     if '..' in media_destination.parts:
@@ -553,7 +563,7 @@ def restore_check(settings, target, source, media_destination, *, confirmed=Fals
                 raise BackupError('恢复后的媒体校验失败；隔离副本保留供检查')
     return {'status': 'restore-check-complete', 'database': target.name,
             'media_check_directory': str(media_destination),
-            'object_store': manifest.get('media', {}).get('object_store', {}).get('coverage'),
+            'object_store': manifest['media']['object_store']['coverage'],
             'note': '隔离库和媒体保留供检查；没有切换生产或上传生产对象存储'}
 
 
