@@ -2,6 +2,8 @@
 venv/
 .idea/
 .local/
+.playwright-mcp/
+.workbuddy-ai/
 __pycache__/
 .pytest_cache/
 *.py[cod]

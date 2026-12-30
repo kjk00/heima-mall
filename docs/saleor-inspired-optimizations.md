@@ -48,4 +48,4 @@ MYSQL_COMMERCE_TESTS=1 .venv/bin/python -m pytest -q tests/test_commerce_optimiz
 - 新增默认回归：14 项通过，覆盖同步/异步适配器、205 件商品跨批次、后批次失败整体回滚、店铺切换、快照与幂等重放、审计参数、字面搜索、ORM 对象刷新及有界排序锁查询。
 - 真实 MySQL：1 项通过。同步与异步后端同时争抢同一组 205 件商品的最后库存，输入锁集合顺序相反，结果一方 201、一方 409；仅生成一笔订单及 205 条明细，库存为零，失败方购物车保留。仅在随机测试数据库中操作并于结束后清理，未修改实际商城业务表。
 
-本轮没有部署或重启商城，未调整真实数据库表结构，没有新增运行依赖。Saleor 源码副本和本地测量原始结果保存在被忽略的 `.local/` 中。Context7 当次不可用，SQLAlchemy 接口另对照其 [2.0 异步文档](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html)。
+本轮没有部署或重启商城，未调整真实数据库表结构，没有新增运行依赖。Saleor 源码副本和本地测量原始结果曾临时保存在被忽略的 `.local/` 中，已于 2026-12-30 验收后清理，测量结论保留在本文。Context7 当次不可用，SQLAlchemy 接口另对照其 [2.0 异步文档](https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html)。

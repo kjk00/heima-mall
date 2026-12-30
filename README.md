@@ -11,6 +11,8 @@
 
 ## 立即运行
 
+完整的一键部署、日常运行和服务器配置见 [部署与运行文档](DEPLOYMENT.md)。已安装 Python 3.12+ 和 Docker Compose v2 时，可直接运行 `python3 scripts/deploy.py`。
+
 需要 **Python 3.12 或更高版本、MySQL 8.0.16 或更高版本**。先启动本地 MySQL，并在项目根目录配置连接：
 
 ```bash
